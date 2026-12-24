@@ -1,5 +1,10 @@
 import { neon } from "npm:@neondatabase/serverless";
 import { authenticate, unauthorizedResponse } from "../_shared/auth.ts";
+import { loadActor } from "../_shared/actor.ts";
+import {
+  canSeeInvoice, decideInvoiceUpdate, decideTableAccess, INVOICE_INSERT_COLUMNS,
+  isSecretConfigKey, permissionsFor, SECRET_MASK, visibleConfigRows, type DataAction,
+} from "../_shared/access.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -124,25 +129,54 @@ Deno.serve(async (req) => {
     return new Response(null, { headers: corsHeaders });
   }
 
-  // Require a valid app JWT for all data-proxy requests.
+  // 1. Must be a signed-in staff member of this org. System API keys are for
+  //    the documented integration endpoints, not for raw table access.
   const claims = await authenticate(req);
   if (!claims) return unauthorizedResponse(corsHeaders);
+  if (claims.kind !== "session") return err(403, "This endpoint is only available to signed-in staff");
+  if (!ORG_DB_MAP[req.headers.get("x-org-id") || ""]) return err(400, "Unknown organisation");
 
   try {
     const sql = getDb(req);
     const body = await req.json();
-    const { action, table } = body;
+    const { action, table } = body ?? {};
 
-    if (!table || !ALLOWED_TABLES.has(table)) {
-      return err(400, `Invalid table: ${table}`);
+    if (typeof table !== "string" || !ALLOWED_TABLES.has(table)) {
+      return err(400, `Invalid table: ${String(table)}`);
+    }
+    if (!["query", "insert", "update", "delete", "upsert"].includes(action)) {
+      return err(400, `Unknown action "${String(action ?? "")}". Valid: query, insert, update, delete, upsert`);
     }
 
     const tbl = safeName(table);
+    const filters: Record<string, unknown> =
+      body.filters && typeof body.filters === "object" && !Array.isArray(body.filters) ? body.filters : {};
+    const hasFilters = Object.keys(filters).length > 0;
+
+    // 2. What this person may do is decided here, from the verified session
+    //    and the staff table — never from anything the browser sends.
+    const actor = await loadActor(sql as any, claims);
+    const access = decideTableAccess(actor, table, action as DataAction, {
+      hasFilters,
+      clearAll: body.clearAll === true,
+      conflictKey: typeof body.conflictKey === "string" ? body.conflictKey : undefined,
+    });
+    if (!access.ok) return err(403, access.reason);
+
+    const project = (rows: Record<string, unknown>[], select: unknown) => {
+      if (typeof select !== "string" || !select || select.trim() === "*") return rows;
+      const cols = select.split(",").map((c) => safeName(c.trim()));
+      return rows.map((r) => Object.fromEntries(cols.map((c) => [c, r[c]])));
+    };
 
     // ── QUERY ──
     if (action === "query") {
-      const { select = "*", filters = {}, orFilters, order, limit, maybeSingle } = body;
-      const sel = safeSelect(select);
+      const { select = "*", orFilters, order, limit, maybeSingle } = body;
+      // Row-level rules need the full row, so these tables are read whole and
+      // trimmed to the requested columns afterwards.
+      const rowScoped = table === "global_config" ||
+        (table === "invoices" && !permissionsFor(actor).canViewAllInvoices);
+      const sel = rowScoped ? "*" : safeSelect(select);
       const params: unknown[] = [];
       const conditions: string[] = [];
 
@@ -170,42 +204,98 @@ Deno.serve(async (req) => {
         query += ` ORDER BY ${safeName(order.column)} ${order.ascending === false ? "DESC" : "ASC"}`;
       }
 
-      if (maybeSingle) {
-        query += " LIMIT 1";
-      } else if (limit) {
-        params.push(limit);
+      const max = maybeSingle ? 1 : (Number.isFinite(Number(limit)) && Number(limit) > 0 ? Number(limit) : 0);
+      if (!rowScoped && max > 0) {
+        params.push(max);
         query += ` LIMIT $${params.length}`;
       }
 
-      const rows = await runQuery(sql, query, params);
+      let rows = (await runQuery(sql, query, params)) as Record<string, unknown>[];
+      if (table === "global_config") rows = visibleConfigRows(actor, rows);
+      else if (rowScoped) rows = rows.filter((r) => canSeeInvoice(actor, r));
+      if (rowScoped) {
+        if (max > 0) rows = rows.slice(0, max);
+        rows = project(rows, select);
+      }
       return ok({ rows: maybeSingle ? (rows[0] || null) : rows });
     }
 
     // ── INSERT ──
     if (action === "insert") {
       const { row } = body;
-      if (!row || typeof row !== "object") return err(400, "Missing row data");
+      if (!row || typeof row !== "object" || Array.isArray(row)) return err(400, "Missing row data");
 
       // Strip tenant fields that no longer exist in NeonDB tables
       const { org_id: _o, environment: _e, ...cleanRow } = row;
       const sanitizedRow = sanitizeValue(cleanRow) as Record<string, unknown>;
+
+      if (table === "invoice_logs" || table === "activity_logs") {
+        // The audit trail always records who really did it.
+        sanitizedRow.performed_by = actor.id;
+        delete sanitizedRow.id;
+        delete sanitizedRow.created_at;
+      }
+
+      if (table === "invoices") {
+        for (const k of Object.keys(sanitizedRow)) {
+          if (!INVOICE_INSERT_COLUMNS.has(k)) return err(400, `Field "${k}" cannot be set when creating an invoice`);
+        }
+        sanitizedRow.submitted_by_system_id = actor.id;
+
+        // Whether approval is needed is decided here, not by the browser.
+        let needsApproval = sanitizedRow.requires_approval === true;
+        if (!needsApproval) {
+          const flagged = await runQuery(sql,
+            `SELECT 1 FROM user_approval_flags WHERE requires_approval = true
+               AND (system_id = $1 OR lower(user_name) = ANY($2::text[])) LIMIT 1`,
+            [actor.id, actor.names]) as unknown[];
+          needsApproval = flagged.length > 0;
+        }
+        if (!needsApproval && sanitizedRow.template_id) {
+          const tpl = await runQuery(sql,
+            `SELECT 1 FROM invoice_templates WHERE id::text = $1 AND requires_approval = true LIMIT 1`,
+            [String(sanitizedRow.template_id)]) as unknown[];
+          needsApproval = tpl.length > 0;
+        }
+        sanitizedRow.requires_approval = needsApproval;
+        sanitizedRow.status = needsApproval ? "pending_approval" : "submitted";
+      }
+
       const entries = Object.entries(sanitizedRow);
       const keys = entries.map(([k]) => safeName(k));
       const values = entries.map(([k, v]) => toPgValue(k, v));
       const placeholders = values.map((_, i) => `$${i + 1}`);
 
       const query = `INSERT INTO ${tbl} (${keys.join(", ")}) VALUES (${placeholders.join(", ")}) RETURNING *`;
-      const rows = await runQuery(sql, query, values);
-      return ok({ row: rows[0] });
+      const rows = await runQuery(sql, query, values) as Record<string, unknown>[];
+      const out = table === "global_config" ? visibleConfigRows(actor, rows) : rows;
+      return ok({ row: out[0] });
     }
 
     // ── UPDATE ──
     if (action === "update") {
-      const { updates, filters = {} } = body;
-      if (!updates || typeof updates !== "object") return err(400, "Missing updates");
+      const { updates } = body;
+      if (!updates || typeof updates !== "object" || Array.isArray(updates)) return err(400, "Missing updates");
 
       const { org_id: _o2, environment: _e2, ...cleanUpdates } = updates;
-      const sanitizedUpdates = sanitizeValue(cleanUpdates) as Record<string, unknown>;
+      let sanitizedUpdates = sanitizeValue(cleanUpdates) as Record<string, unknown>;
+
+      if (table === "invoices") {
+        // One invoice at a time, and only the changes this person's role allows.
+        const filterKeys = Object.keys(filters);
+        if (filterKeys.length !== 1 || filterKeys[0] !== "id") return err(400, "Invoices can only be updated one at a time, by id");
+        const current = await runQuery(sql, `SELECT * FROM invoices WHERE id = $1 LIMIT 1`, [filters.id]) as Record<string, unknown>[];
+        if (current.length === 0) return err(404, "Invoice not found");
+        const decision = decideInvoiceUpdate(actor, current[0], sanitizedUpdates);
+        if (!decision.ok) return err(403, decision.reason);
+        sanitizedUpdates = decision.updates;
+      }
+
+      if (table === "global_config") {
+        // A masked secret coming back unchanged must not overwrite the real one.
+        if (isSecretConfigKey(filters.key) && sanitizedUpdates.value === SECRET_MASK) delete sanitizedUpdates.value;
+      }
+
       const params: unknown[] = [];
       const setClauses: string[] = [];
 
@@ -213,24 +303,22 @@ Deno.serve(async (req) => {
         params.push(toPgValue(key, value));
         setClauses.push(`${safeName(key)} = $${params.length}`);
       }
+      if (setClauses.length === 0) return ok({ rows: [] });
 
       const conditions: string[] = [];
       for (const [key, value] of Object.entries(filters)) {
         params.push(value);
         conditions.push(`${safeName(key)} = $${params.length}`);
       }
+      if (conditions.length === 0) return err(400, "A filter is required for this change");
 
-      let query = `UPDATE ${tbl} SET ${setClauses.join(", ")}`;
-      if (conditions.length > 0) query += ` WHERE ${conditions.join(" AND ")}`;
-      query += " RETURNING *";
-
-      const rows = await runQuery(sql, query, params);
-      return ok({ rows });
+      const query = `UPDATE ${tbl} SET ${setClauses.join(", ")} WHERE ${conditions.join(" AND ")} RETURNING *`;
+      const rows = await runQuery(sql, query, params) as Record<string, unknown>[];
+      return ok({ rows: table === "global_config" ? visibleConfigRows(actor, rows) : rows });
     }
 
     // ── DELETE ──
     if (action === "delete") {
-      const { filters = {} } = body;
       const params: unknown[] = [];
       const conditions: string[] = [];
 
@@ -239,20 +327,29 @@ Deno.serve(async (req) => {
         conditions.push(`${safeName(key)} = $${params.length}`);
       }
 
+      // Removing every row is only reached when decideTableAccess allowed an
+      // explicit admin "clear all" on a table meant to be clearable.
       let query = `DELETE FROM ${tbl}`;
       if (conditions.length > 0) query += ` WHERE ${conditions.join(" AND ")}`;
+      else if (body.clearAll !== true) return err(400, "A filter is required for this change");
 
       await runQuery(sql, query, params);
       return ok({ success: true });
     }
 
-    // ── UPSERT ──
+    // ── UPSERT ── (settings only, admins only — see decideTableAccess)
     if (action === "upsert") {
       const { row, conflictKey } = body;
-      if (!row || !conflictKey) return err(400, "Missing row or conflictKey");
+      if (!row || typeof row !== "object" || Array.isArray(row) || !conflictKey) return err(400, "Missing row or conflictKey");
 
       const { org_id: _o3, environment: _e3, ...cleanRow } = row;
       const sanitizedRow = sanitizeValue(cleanRow) as Record<string, unknown>;
+
+      // A masked secret coming back unchanged must not overwrite the real one.
+      if (isSecretConfigKey(sanitizedRow.key) && sanitizedRow.value === SECRET_MASK) {
+        return ok({ row: { key: sanitizedRow.key, value: SECRET_MASK } });
+      }
+
       const entries = Object.entries(sanitizedRow);
       const keys = entries.map(([k]) => k);
       const vals = entries.map(([k, v]) => toPgValue(k, v));
@@ -266,11 +363,11 @@ Deno.serve(async (req) => {
         .join(", ");
 
       const query = `INSERT INTO ${tbl} (${colList}) VALUES (${valList}) ON CONFLICT (${safeCK}) DO UPDATE SET ${updateList} RETURNING *`;
-      const rows = await runQuery(sql, query, vals);
-      return ok({ row: rows[0] });
+      const rows = await runQuery(sql, query, vals) as Record<string, unknown>[];
+      return ok({ row: visibleConfigRows(actor, rows)[0] });
     }
 
-    return err(400, `Unknown action "${String(action ?? "")}". Valid: query, insert, update, delete, upsert`);
+    return err(400, "Unknown action");
   } catch (e) {
     console.error("data-proxy error:", e);
     return err(500, "Internal server error");

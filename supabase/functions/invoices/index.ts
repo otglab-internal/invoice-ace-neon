@@ -3,6 +3,8 @@ import { getSmtpConfig, getSandboxTestEmail, sendEmailViaSMTP, buildApprovalEmai
 import { buildPdfAttachment, fetchPdfBase64FromR2 } from "../_shared/pdf-artifacts.ts";
 import { authenticate as fgAuthenticate } from "../_shared/auth.ts";
 import { pushInvoiceToXero } from "../_shared/xero-invoice.ts";
+import { loadActor } from "../_shared/actor.ts";
+import { canSeeInvoice, permissionsFor } from "../_shared/access.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -58,6 +60,32 @@ function externalUnauthorized() {
     error: "Missing or invalid API key. Send your system API key in the x-api-key header; it must be valid for this org and environment.",
     code: "unauthorized",
   }), { status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+}
+
+const jsonRes = (payload: unknown, status = 200) =>
+  new Response(JSON.stringify(payload), { status, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+
+// Load an invoice from the database and check the caller may act on it.
+// Staff sessions are held to their role, tags and ownership; a system API key
+// acts for the whole organisation it was issued to. The row always comes from
+// the database — never from the request body.
+async function loadInvoiceFor(
+  sql: any,
+  claims: { kind: string; id: string; role: string; name: string; raw: Record<string, unknown> },
+  invoiceId: unknown,
+  need: "view" | "approve" = "view",
+): Promise<{ row: any } | { res: Response }> {
+  if (typeof invoiceId !== "string" || !invoiceId) return { res: jsonRes({ error: "invoice id is required" }, 400) };
+  const rows = await sql.query(`SELECT * FROM invoices WHERE id = $1 LIMIT 1`, [invoiceId]);
+  if (!rows || rows.length === 0) return { res: jsonRes({ error: "Invoice not found" }, 404) };
+  if (claims.kind === "session") {
+    const actor = await loadActor(sql, claims as any);
+    if (!canSeeInvoice(actor, rows[0])) return { res: jsonRes({ error: "You do not have access to this invoice", code: "forbidden" }, 403) };
+    if (need === "approve" && !permissionsFor(actor).isApprover) {
+      return { res: jsonRes({ error: "Only approvers can do this", code: "forbidden" }, 403) };
+    }
+  }
+  return { row: rows[0] };
 }
 
 // Invoices are pushed straight to Xero via ../_shared/xero-invoice.ts, which
@@ -494,8 +522,15 @@ Deno.serve(async (req) => {
       const orgId = bodyOrgId || req.headers.get("x-org-id") || "";
       const environment = req.headers.get("x-environment") || "production";
 
+      const amendSql = getDb(req, orgId);
+      const amendLoaded = await loadInvoiceFor(amendSql, claims, invoiceId, "approve");
+      if ("res" in amendLoaded) return amendLoaded.res;
+      if (amendLoaded.row.amendment_status !== "approved") {
+        return jsonRes({ error: "This invoice has no approved amendment to send to Xero", code: "not_approved" }, 409);
+      }
+
       const result = await pushInvoiceToXero({
-        sql: getDb(req, orgId),
+        sql: amendSql,
         invoiceId,
         orgId,
         environment,
@@ -545,8 +580,16 @@ Deno.serve(async (req) => {
       const orgId = bodyOrgId || req.headers.get("x-org-id") || "";
       const environment = req.headers.get("x-environment") || "production";
 
+      const pushSql = getDb(req, orgId);
+      const pushLoaded = await loadInvoiceFor(pushSql, claims, invoiceId);
+      if ("res" in pushLoaded) return pushLoaded.res;
+      // Never send an invoice that is still waiting for approval, or was rejected.
+      if (!["approved", "submitted", "pushed"].includes(String(pushLoaded.row.status))) {
+        return jsonRes({ error: "This invoice has not been approved, so it cannot be sent to Xero", code: "not_approved" }, 409);
+      }
+
       const result = await pushInvoiceToXero({
-        sql: getDb(req, orgId),
+        sql: pushSql,
         invoiceId,
         orgId,
         environment,
@@ -585,10 +628,13 @@ Deno.serve(async (req) => {
           headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
       }
-      const { invoice } = body;
       const orgId = bodyOrgId || req.headers.get("x-org-id") || "";
       const environment = req.headers.get("x-environment") || "production";
       const dbSql = getDb(req, orgId);
+      // The email is built from the stored invoice, not from what the browser sends.
+      const emailLoaded = await loadInvoiceFor(dbSql, claims, body.invoiceId ?? body.invoice?.id);
+      if ("res" in emailLoaded) return emailLoaded.res;
+      const invoice = emailLoaded.row;
 
       try {
         const approvalNoticeRows = await dbSql`SELECT value FROM global_config WHERE key = 'approval_notice_emails' LIMIT 1`;
@@ -628,7 +674,7 @@ Deno.serve(async (req) => {
         });
       } catch (emailErr) {
         console.error("invoices: send-approval-email error:", emailErr);
-        return new Response(JSON.stringify({ error: String(emailErr) }), {
+        return new Response(JSON.stringify({ error: "Failed to send the email" }), {
           status: 500,
           headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
@@ -644,10 +690,13 @@ Deno.serve(async (req) => {
           headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
       }
-      const { invoice } = body;
       const orgId = bodyOrgId || req.headers.get("x-org-id") || "";
       const environment = req.headers.get("x-environment") || "production";
       const dbSql = getDb(req, orgId);
+      // The email is built from the stored invoice, not from what the browser sends.
+      const emailLoaded = await loadInvoiceFor(dbSql, claims, body.invoiceId ?? body.invoice?.id);
+      if ("res" in emailLoaded) return emailLoaded.res;
+      const invoice = emailLoaded.row;
 
       console.log(`invoices: [SEND-APPROVED-EMAIL] Starting for invoice ${invoice?.id}, org=${orgId}, env=${environment}`);
 
@@ -695,7 +744,7 @@ Deno.serve(async (req) => {
         });
       } catch (emailErr) {
         console.error("invoices: [SEND-APPROVED-EMAIL] error:", emailErr);
-        return new Response(JSON.stringify({ error: String(emailErr) }), {
+        return new Response(JSON.stringify({ error: "Failed to send the email" }), {
           status: 500,
           headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
@@ -714,198 +763,10 @@ Deno.serve(async (req) => {
     const sql = getDb(req, bodyOrgId);
     const userId = claims.id as string;
 
-    // ACTION: create
-    if (action === "create") {
-      const { contactId, contactName, contactMode, description, quantity, cost, accountCode, centerId, descriptionMode, studentName, age, packageName, firstLesson } = body;
-
-      let finalContactId = contactId;
-      if (contactMode === "new" && contactName) {
-        const result = await sql`INSERT INTO contacts (name, created_by) VALUES (${contactName}, ${userId}) RETURNING id`;
-        finalContactId = result[0].id;
-      }
-
-      const result = await sql`
-        INSERT INTO invoices (contact_id, contact_name, invoice_date, reference, line_items, total, submitted_by_system_id, submitted_by_name, status, requires_approval)
-        VALUES (${finalContactId}, ${contactName || ''}, ${body.invoice_date || new Date().toISOString().split('T')[0]}, ${body.reference || ''}, ${JSON.stringify(body.line_items || [])}::jsonb, ${body.total || 0}, ${userId}, ${body.submitted_by_name || ''}, ${'pending_approval'}, ${true})
-        RETURNING *
-      `;
-
-      return new Response(JSON.stringify({ invoice: result[0] }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-
-    // ACTION: list
-    if (action === "list") {
-      const { status, limit = 50, offset = 0 } = body;
-      let invoices;
-      if (status) {
-        invoices = await sql`SELECT * FROM invoices WHERE status = ${status} ORDER BY created_at DESC LIMIT ${limit} OFFSET ${offset}`;
-      } else {
-        invoices = await sql`SELECT * FROM invoices ORDER BY created_at DESC LIMIT ${limit} OFFSET ${offset}`;
-      }
-      return new Response(JSON.stringify({ invoices }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-
-    // ACTION: get
-    if (action === "get") {
-      const { invoiceId } = body;
-      const result = await sql`SELECT * FROM invoices WHERE id = ${invoiceId} LIMIT 1`;
-      if (result.length === 0) {
-        return new Response(JSON.stringify({ error: "Invoice not found" }), {
-          status: 404, headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
-      }
-      return new Response(JSON.stringify({ invoice: result[0] }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-
-    // ACTION: approve
-    if (action === "approve") {
-      const { invoiceId, notes } = body;
-      const role = claims.role as string;
-      if (role !== "accountant" && role !== "admin") {
-        return new Response(JSON.stringify({ error: "Insufficient permissions" }), {
-          status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
-      }
-      const result = await sql`
-        UPDATE invoices SET status = 'approved', approval_note = ${notes || null}, approved_by = ${userId}, approved_at = NOW()
-        WHERE id = ${invoiceId} AND status = 'pending_approval' RETURNING *
-      `;
-      if (result.length === 0) {
-        return new Response(JSON.stringify({ error: "Invoice not found or already processed" }), {
-          status: 404, headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
-      }
-
-      const approvedInvoice = result[0];
-
-      // Create the invoice directly in the Xero organisation bound to this slice.
-      let approveXero: Awaited<ReturnType<typeof pushInvoiceToXero>> | null = null;
-      try {
-        approveXero = await pushInvoiceToXero({
-          sql,
-          invoiceId: approvedInvoice.id,
-          orgId: bodyOrgId,
-          environment: req.headers.get("x-environment") || "production",
-        });
-        if (!approveXero.ok) {
-          console.error("approve: Xero push failed:", approveXero.error, approveXero.detail);
-        }
-      } catch (xeroErr) {
-        console.error("approve: Xero push threw:", xeroErr);
-        approveXero = { ok: false, error: (xeroErr as Error).message };
-      }
-
-
-      // Send approved invoice notification email
-      console.log(`invoices: [APPROVE] Starting email notification flow for invoice ${approvedInvoice.id}`);
-      try {
-        const approvedEmailRows = await sql`SELECT value FROM global_config WHERE key = 'approved_invoice_emails' LIMIT 1`;
-        console.log(`invoices: [APPROVE] approved_invoice_emails config row:`, JSON.stringify(approvedEmailRows));
-        const approvedEmails = (approvedEmailRows[0]?.value || "").split(",").map((e: string) => e.trim()).filter(Boolean);
-        console.log(`invoices: [APPROVE] Parsed email recipients:`, approvedEmails);
-
-        if (approvedEmails.length > 0) {
-          const smtpConfig = await getSmtpConfig(sql);
-          console.log(`invoices: [APPROVE] SMTP config found: ${smtpConfig ? 'YES' : 'NO'}`, smtpConfig ? { host: smtpConfig.host, port: smtpConfig.port, from: smtpConfig.from_email } : null);
-          if (smtpConfig) {
-            const environment = req.headers.get("x-environment") || "production";
-            const sandboxEmail = environment === "sandbox" ? await getSandboxTestEmail(sql) : null;
-            const recipients = sandboxEmail ? [sandboxEmail] : approvedEmails;
-            console.log(`invoices: [APPROVE] Sending to recipients:`, recipients, `(env: ${environment}, sandbox override: ${sandboxEmail})`);
-
-            const htmlBody = buildApprovedEmailHtml(approvedInvoice);
-            await sendEmailViaSMTP(smtpConfig, recipients, `Invoice Approved – ${approvedInvoice.invoice_number || "N/A"} – ${approvedInvoice.contact_name || "N/A"}`, htmlBody);
-            console.log(`invoices: [APPROVE] sendEmailViaSMTP completed successfully`);
-
-            await sql`
-              INSERT INTO activity_logs (action_type, category, performed_by, performed_by_name, details)
-              VALUES ('email_sent', 'email', 'system', 'System', ${JSON.stringify({
-                type: 'approved_invoice',
-                recipients,
-                invoice_id: approvedInvoice.id,
-                contact_name: approvedInvoice.contact_name,
-                total: approvedInvoice.total,
-                approved_by: userId,
-              })}::jsonb)
-            `;
-            console.log(`invoices: [APPROVE] Email activity logged for invoice ${approvedInvoice.id}`);
-          } else {
-            console.warn(`invoices: [APPROVE] SMTP not configured — skipping email`);
-          }
-        } else {
-          console.warn(`invoices: [APPROVE] No approved_invoice_emails configured — skipping email`);
-        }
-      } catch (emailErr) {
-        console.error("invoices: [APPROVE] Failed to send approved invoice email:", emailErr);
-      }
-
-      return new Response(JSON.stringify({
-        invoice: approvedInvoice,
-        xero: approveXero
-          ? {
-              pushed: approveXero.ok,
-              invoice_number: approveXero.invoiceNumber ?? null,
-              xero_invoice_id: approveXero.xeroInvoiceId ?? null,
-              tenant_name: approveXero.tenantName ?? null,
-              emailed: approveXero.emailed ?? false,
-              error: approveXero.ok ? null : approveXero.error ?? null,
-            }
-          : null,
-      }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-
-    // ACTION: reject
-    if (action === "reject") {
-      const { invoiceId, reason } = body;
-      const role = claims.role as string;
-      if (role !== "accountant" && role !== "admin") {
-        return new Response(JSON.stringify({ error: "Insufficient permissions" }), {
-          status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
-      }
-      const result = await sql`
-        UPDATE invoices SET status = 'rejected', approval_note = ${reason || null}, approved_by = ${userId}, approved_at = NOW()
-        WHERE id = ${invoiceId} AND status = 'pending_approval' RETURNING *
-      `;
-      if (result.length === 0) {
-        return new Response(JSON.stringify({ error: "Invoice not found or already processed" }), {
-          status: 404, headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
-      }
-      return new Response(JSON.stringify({ invoice: result[0] }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-
-    // ACTION: stats
-    if (action === "stats") {
-      const result = await sql`
-        SELECT COUNT(*)::int as total,
-          COUNT(*) FILTER (WHERE status = 'pending_approval')::int as pending,
-          COUNT(*) FILTER (WHERE status = 'approved')::int as approved,
-          COUNT(*) FILTER (WHERE status = 'rejected')::int as rejected
-        FROM invoices
-      `;
-      return new Response(JSON.stringify({ stats: result[0] }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-
-    // ACTION: contacts
-    if (action === "contacts") {
-      const contacts = await sql`SELECT id, name FROM contacts ORDER BY name`;
-      return new Response(JSON.stringify({ contacts }), {
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
+    // The old generic actions (create, list, get, approve, reject, stats,
+    // contacts) were removed: the app never used them and they applied no
+    // role or ownership rules. Use api-submit / api-get, or the app itself.
+    void sql; void userId;
 
     return new Response(JSON.stringify({ error: "Unknown action" }), {
       status: 400,

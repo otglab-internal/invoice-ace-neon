@@ -115,6 +115,7 @@ Deno.serve(async (req) => {
             sub: data.user.id,
             email: data.user.email,
             role: data.user.role,
+            name: `${data.user.first_name ?? ""} ${data.user.last_name ?? ""}`.trim(),
             org: orgId,
             env: data.environment,
           });

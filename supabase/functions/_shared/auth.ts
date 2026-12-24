@@ -163,7 +163,7 @@ async function verifyApiKey(
   return null;
 }
 
-async function verifyLocalSession(token: string): Promise<Principal | null> {
+async function verifyLocalSession(token: string, orgId = ""): Promise<Principal | null> {
   try {
     const raw = token.slice("ses_local_".length);
     const [bodyB64, sigB64] = raw.split(".");
@@ -195,6 +195,12 @@ async function verifyLocalSession(token: string): Promise<Principal | null> {
     if (typeof body.exp === "number" && Date.now() > body.exp) return null;
     const id = pickString(body.sub);
     if (!id) return null;
+    // A session is issued for one organisation and is only valid there.
+    const tokenOrg = pickString(body.org);
+    if (tokenOrg && orgId && tokenOrg !== orgId) {
+      console.warn("verifyLocalSession: session used on a different organisation");
+      return null;
+    }
     return {
       kind: "session",
       id,
@@ -214,7 +220,7 @@ async function verifySession(
   token: string,
   orgId: string,
 ): Promise<Principal | null> {
-  if (token.startsWith("ses_local_")) return verifyLocalSession(token);
+  if (token.startsWith("ses_local_")) return verifyLocalSession(token, orgId);
   try {
     const res = await fetch(AUTH_URL, {
       method: "POST",

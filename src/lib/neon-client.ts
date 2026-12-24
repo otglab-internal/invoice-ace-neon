@@ -90,9 +90,11 @@ export async function neonUpdate(
 
 export async function neonDelete(
   table: string,
-  filters: Record<string, any>
+  filters: Record<string, any>,
+  options?: { clearAll?: boolean }
 ): Promise<{ error: any }> {
-  const res = await invoke({ action: "delete", table, filters });
+  // Removing every row needs an explicit clearAll and is admin-only on the server.
+  const res = await invoke({ action: "delete", table, filters, ...(options?.clearAll ? { clearAll: true } : {}) });
   return { error: res.error };
 }
 
