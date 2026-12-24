@@ -59,6 +59,11 @@ async function verifyApiKey(
     console.warn("verifyApiKey: key does not start with prod_/sb_");
     return null;
   }
+  // A sandbox key must never act on production data.
+  if (environment === "production" && apiKey.startsWith("sb_")) {
+    console.warn("verifyApiKey: sandbox key used against production");
+    return null;
+  }
   // Probe the gateway. Try a few lightweight actions — different keys are
   // scoped to different entities, so we accept the first that comes back as
   // a structured response containing systemId/allowedSystemIds. If the
@@ -98,6 +103,12 @@ async function verifyApiKey(
       const errStr = pickString((data as any)?.error, (data as any)?.message).toLowerCase();
       if (errStr.includes("invalid api key") || errStr.includes("api key not found") || errStr.includes("expired")) {
         console.warn("verifyApiKey: gateway rejected key:", errStr);
+        return null;
+      }
+      // The gateway answers an unknown key with 200 { valid: false } on
+      // verify-key and 401 elsewhere. Neither is ever an accepted key.
+      if ((data as any)?.valid === false || res.status === 401) {
+        console.warn(`verifyApiKey: gateway rejected key (status ${res.status})`);
         return null;
       }
 
@@ -157,7 +168,7 @@ async function verifyLocalSession(token: string): Promise<Principal | null> {
     const raw = token.slice("ses_local_".length);
     const [bodyB64, sigB64] = raw.split(".");
     if (!bodyB64 || !sigB64) return null;
-    const secret = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
+    const secret = (globalThis as any).Deno?.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
     const key = await crypto.subtle.importKey(
       "raw",
       new TextEncoder().encode(secret),
@@ -250,10 +261,12 @@ async function verifySession(
  */
 export async function authenticate(
   req: Request,
-  opts: { targetSystem?: string } = {},
+  opts: { targetSystem?: string; orgId?: string; environment?: string } = {},
 ): Promise<Principal | null> {
-  const orgId = req.headers.get("x-org-id") || "";
-  const environment = req.headers.get("x-environment") || "production";
+  // Callers that resolve the org/environment themselves (e.g. org_id in the
+  // body) pass them in, so the key is checked against the slice it acts on.
+  const orgId = opts.orgId || req.headers.get("x-org-id") || "";
+  const environment = opts.environment || req.headers.get("x-environment") || "production";
 
   const apiKey = req.headers.get("x-api-key")?.trim();
   const sessionHeader =

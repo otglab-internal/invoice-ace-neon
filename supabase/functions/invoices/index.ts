@@ -43,6 +43,23 @@ async function authenticate(req: Request) {
   return await fgAuthenticate(req);
 }
 
+// External-system endpoints (api-submit / api-get): the caller must present a
+// valid Federated Gateway API key (or a staff session) for the exact org +
+// environment the request acts on. Without this, anyone could create
+// AUTHORISED invoices in Xero.
+async function authenticateExternal(req: Request, bodyOrgId: unknown) {
+  const orgId = (typeof bodyOrgId === "string" && bodyOrgId) || req.headers.get("x-org-id") || "";
+  const environment = req.headers.get("x-environment") || "production";
+  return await fgAuthenticate(req, { orgId, environment });
+}
+
+function externalUnauthorized() {
+  return new Response(JSON.stringify({
+    error: "Missing or invalid API key. Send your system API key in the x-api-key header; it must be valid for this org and environment.",
+    code: "unauthorized",
+  }), { status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+}
+
 // Invoices are pushed straight to Xero via ../_shared/xero-invoice.ts, which
 // reads the Xero connection bound to this org + environment slice.
 
@@ -63,8 +80,10 @@ Deno.serve(async (req) => {
       );
     }
 
-    // api-submit — external system invoice push (no auth required)
+    // api-submit — external system invoice push. Requires x-api-key (or a staff session).
     if (action === "api-submit") {
+      const apiPrincipal = await authenticateExternal(req, bodyOrgId);
+      if (!apiPrincipal) return externalUnauthorized();
       const { system_id, user_id, user_name, user_email, contact_id, contact_name, invoice_date, reference, line_items, source_system, source_system_name, callback_url, currency: bodyCurrency } = body;
       // External API submissions are always treated as free-text — templates are a UI-only concept.
       const template_id = null;
@@ -356,10 +375,12 @@ Deno.serve(async (req) => {
       });
     }
 
-    // api-get — external system invoice fetch (no auth required, mirrors api-submit)
+    // api-get — external system invoice fetch. Requires x-api-key (or a staff session).
     // Returns invoice metadata + INV PDF as base64 inline.
     // Receipt PDFs are generated client-side only and never persisted, so they are not returned.
     if (action === "api-get") {
+      const apiPrincipal = await authenticateExternal(req, bodyOrgId);
+      if (!apiPrincipal) return externalUnauthorized();
       const { invoice_id } = body;
 
       if (!invoice_id || typeof invoice_id !== "string") {

@@ -113,18 +113,19 @@ x-environment: sandbox`}
           </div>
 
           <div>
-            <p className="text-xs font-semibold text-foreground mb-2">Public endpoints (no auth beyond anon key)</p>
+            <p className="text-xs font-semibold text-foreground mb-2">Invoice endpoints (api-submit / api-get)</p>
             <pre className="text-xs bg-muted p-4 rounded-lg text-foreground overflow-x-auto whitespace-pre">
 {`Content-Type: application/json
 apikey: <SUPABASE_ANON_KEY>
 Authorization: Bearer <SUPABASE_ANON_KEY>
+x-api-key: <your system API key>
 x-org-id: otg_lab
 x-environment: sandbox`}
             </pre>
             <p className="text-xs text-muted-foreground mt-2">
-              <code>api-submit</code>, <code>api-get</code>, and the PDF webhook currently accept the
-              anon key only. To restrict them to registered systems, add <code>x-api-key</code> and the
-              gateway will enforce allowed-system checks.
+              <code>api-submit</code> and <code>api-get</code> require <code>x-api-key</code>. The key must be
+              valid for the org and environment in the request; a sandbox key (<code>sb_</code>) is rejected
+              on production. Requests without a valid key get <code>401 unauthorized</code>.
             </p>
           </div>
 
@@ -153,8 +154,8 @@ x-environment: sandbox`}
                 </tr>
               </thead>
               <tbody className="divide-y divide-border text-foreground">
-                <tr><td className="py-2 pr-4 font-mono break-all">/functions/v1/invoices</td><td className="py-2 pr-4 font-mono">api-submit</td><td className="py-2 pr-4 text-muted-foreground">Create invoice from external system</td><td className="py-2 text-muted-foreground">No</td></tr>
-                <tr><td className="py-2 pr-4 font-mono break-all">/functions/v1/invoices</td><td className="py-2 pr-4 font-mono">api-get</td><td className="py-2 pr-4 text-muted-foreground">Fetch invoice + PDFs (base64)</td><td className="py-2 text-muted-foreground">No</td></tr>
+                <tr><td className="py-2 pr-4 font-mono break-all">/functions/v1/invoices</td><td className="py-2 pr-4 font-mono">api-submit</td><td className="py-2 pr-4 text-muted-foreground">Create invoice from external system</td><td className="py-2 text-muted-foreground">Yes</td></tr>
+                <tr><td className="py-2 pr-4 font-mono break-all">/functions/v1/invoices</td><td className="py-2 pr-4 font-mono">api-get</td><td className="py-2 pr-4 text-muted-foreground">Fetch invoice + PDFs (base64)</td><td className="py-2 text-muted-foreground">Yes</td></tr>
                 <tr><td className="py-2 pr-4 font-mono break-all">/functions/v1/xero</td><td className="py-2 pr-4 font-mono">list-xero-contacts</td><td className="py-2 pr-4 text-muted-foreground">Search Xero contacts (paginated)</td><td className="py-2 text-muted-foreground">Yes</td></tr>
                 <tr><td className="py-2 pr-4 font-mono break-all">/functions/v1/xero</td><td className="py-2 pr-4 font-mono">create-xero-contact</td><td className="py-2 pr-4 text-muted-foreground">Find-or-create Xero contact by name</td><td className="py-2 text-muted-foreground">Yes</td></tr>
                 <tr><td className="py-2 pr-4 font-mono break-all">/functions/v1/invoice-pdf-webhook</td><td className="py-2 pr-4 font-mono">—</td><td className="py-2 pr-4 text-muted-foreground">Legacy: external uploader attaches a Xero PDF</td><td className="py-2 text-muted-foreground">No</td></tr>
@@ -311,6 +312,7 @@ x-environment: sandbox`}
   -H 'Content-Type: application/json' \\
   -H 'apikey: <SUPABASE_ANON_KEY>' \\
   -H 'Authorization: Bearer <SUPABASE_ANON_KEY>' \\
+  -H 'x-api-key: <your system API key>' \\
   -H 'x-org-id: otg_lab' \\
   -H 'x-environment: sandbox' \\
   -d '{
@@ -403,6 +405,7 @@ x-environment: sandbox`}
   -H 'Content-Type: application/json' \\
   -H 'apikey: <SUPABASE_ANON_KEY>' \\
   -H 'Authorization: Bearer <SUPABASE_ANON_KEY>' \\
+  -H 'x-api-key: <your system API key>' \\
   -H 'x-org-id: otg_lab' \\
   -H 'x-environment: sandbox' \\
   -d '{
@@ -654,7 +657,7 @@ app.post("/webhooks/invoice-updates", express.raw({ type: "application/json" }),
               <strong>401 Unauthorized</strong> on <code>/xero</code> — <code>x-app-jwt</code> is missing, malformed, or expired. Re-run the 2-step login flow. This header must be the raw JWT, not <code>Bearer &lt;jwt&gt;</code>.
             </li>
             <li>
-              <strong>401 Unauthorized</strong> on <code>/invoices</code> for <code>api-submit</code>/<code>api-get</code> — this usually means the Supabase gateway rejected the request. Verify both <code>apikey</code> and <code>Authorization: Bearer &lt;anon&gt;</code> use the current publishable key.
+              <strong>401 Unauthorized</strong> on <code>/invoices</code> for <code>api-submit</code>/<code>api-get</code> — <code>x-api-key</code> is missing, invalid, or not valid for the org/environment sent (a sandbox key cannot act on production). Also verify <code>apikey</code> and <code>Authorization: Bearer &lt;anon&gt;</code> use the current publishable key.
             </li>
             <li>
               <strong>"Missing or unknown org"</strong> — <code>x-org-id</code> header (or <code>org_id</code> in body) is missing or not one of the allowed values.
