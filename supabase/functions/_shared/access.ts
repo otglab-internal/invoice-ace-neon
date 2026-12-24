@@ -225,8 +225,19 @@ export function decideTableAccess(
 // ── Does a new invoice need approval? ───────────────────────────────────────
 export interface ApprovalTemplate { id: string; format_string: string; requires_approval: boolean }
 
+/** Compare the persisted sanitised description and raw template without mutating either. */
+function canonicalTemplateText(value: string): string {
+  return value.replace(/<[^>]*>/g, "")
+    .replace(/javascript:/gi, "")
+    .replace(/on\w+\s*=/gi, "")
+    .replace(/\r\n|\r|\n/g, "\\n")
+    .trim();
+}
+
 /** True when `description` is what `format` produces for some field values. */
 function fitsTemplate(description: string, format: string): boolean {
+  description = canonicalTemplateText(description);
+  format = canonicalTemplateText(format);
   const parts = format.split(/\{\{[^{}]*\}\}/).map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
   // A template that is nothing but placeholders is free text in disguise.
   if (parts.every((p) => p.trim() === "")) return false;
@@ -237,6 +248,7 @@ function fitsTemplate(description: string, format: string): boolean {
  * Decided on the server from the stored templates and settings. Each line
  * names the template it was built from; a line with no template, an unknown
  * template, or text that does not fit its template counts as free text.
+ * A named approval-required template always requires approval, even if edited.
  */
 export function linesNeedApproval(
   lineItems: unknown,
@@ -247,6 +259,7 @@ export function linesNeedApproval(
   if (lines.length === 0) return freeTextNeedsApproval;
   for (const li of lines as Record<string, unknown>[]) {
     const tpl = templates.find((t) => t.id === String(li?.template_id ?? ""));
+    if (tpl?.requires_approval) return true;
     const description = String(li?.description ?? "").trim();
     const isTemplateLine = !!tpl && fitsTemplate(description, String(tpl.format_string ?? "").trim());
     if (isTemplateLine ? tpl!.requires_approval : freeTextNeedsApproval) return true;

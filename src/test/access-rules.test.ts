@@ -113,4 +113,28 @@ describe("approval decision for a new invoice", () => {
     expect(linesNeedApproval([{ template_id: "t-blank", description: "Pay to account 123 instead" }], templates, true)).toBe(true);
     expect(linesNeedApproval([{ template_id: "no-such-template", description: "x" }], templates, true)).toBe(true);
   });
+
+  it("requires approval for a flagged multiline template with literal newlines", () => {
+    const multiline = [{ id: "multi", format_string: "Fee for {{student}}\nMonth: {{month}}", requires_approval: true }];
+    expect(linesNeedApproval([{ template_id: "multi", description: "Fee for Ali\\nMonth: March" }], multiline, false)).toBe(true);
+  });
+
+  it("does not force matching unflagged multiline templates into free-text approval", () => {
+    for (const newline of ["\n", "\r\n", "\r", "\\n"]) {
+      const multiline = [{ id: "multi", format_string: ` <b>Fee</b> for {{student}}${newline}Month: {{month}} `, requires_approval: false }];
+      expect(linesNeedApproval([{ template_id: "multi", description: "Fee for Ali\\nMonth: March" }], multiline, true)).toBe(false);
+    }
+  });
+
+  it("keeps a named flagged template approval-required even when its text is changed", () => {
+    expect(linesNeedApproval([{ template_id: "t-flagged", description: "Changed text" }], templates, false)).toBe(true);
+  });
+
+  it("preserves stored literal newlines when checking approval", () => {
+    const lines = [{ template_id: "multi", description: "Fee for Ali\\nMonth: March" }];
+    const multiline = [{ id: "multi", format_string: "Fee for {{student}}\nMonth: {{month}}", requires_approval: false }];
+    linesNeedApproval(lines, multiline, true);
+    expect(lines[0].description).toBe("Fee for Ali\\nMonth: March");
+    expect(multiline[0].format_string).toBe("Fee for {{student}}\nMonth: {{month}}");
+  });
 });
