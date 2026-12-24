@@ -1,3 +1,6 @@
+import { authenticate } from "../_shared/auth.ts";
+import { ALLOWED_ENVIRONMENTS, ALLOWED_ORGS, checkClientsRequest } from "../_shared/clients-request.ts";
+
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers":
@@ -13,8 +16,25 @@ Deno.serve(async (req) => {
   }
 
   try {
-    const environment = req.headers.get("x-environment") || "production";
-    const orgId = req.headers.get("x-org-id") || "";
+    const json = (payload: unknown, status: number) =>
+      new Response(JSON.stringify(payload), { status, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+
+    if (req.method !== "POST") return json({ error: "POST required" }, 405);
+
+    const environment = (req.headers.get("x-environment") || "production").trim();
+    const orgId = (req.headers.get("x-org-id") || "").trim();
+
+    // The org and environment pick which company API key is used, so they
+    // must be known values — never fall back to another company's key.
+    if (!(ALLOWED_ORGS as readonly string[]).includes(orgId)) return json({ error: "Unknown organisation", code: "invalid_org" }, 400);
+    if (!(ALLOWED_ENVIRONMENTS as readonly string[]).includes(environment)) return json({ error: "Unknown environment", code: "invalid_environment" }, 400);
+
+    // Caller must be a signed-in staff member (or a system with its own valid
+    // key) for this exact org + environment before we lend the company key.
+    const principal = await authenticate(req, { orgId, environment });
+    if (!principal) {
+      return json({ error: "Your session has expired. Please sign in again.", code: "unauthorized" }, 401);
+    }
 
     const orgUpper = orgId === "stridekidz" ? "SK" : "OTG";
     const envSuffix = environment === "sandbox" ? "SB" : "PROD";
@@ -22,13 +42,19 @@ Deno.serve(async (req) => {
                    Deno.env.get(environment === "sandbox" ? "AUTH_API_KEY_SANDBOX" : "AUTH_API_KEY_PROD") || "").trim();
 
     if (!apiKey) {
-      return new Response(
-        JSON.stringify({ error: "API key not configured for this environment" }),
-        { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-      );
+      return json({ error: "API key not configured for this environment" }, 500);
     }
 
-    const body = await req.text();
+    // Only forward the lookups and creates the app itself needs.
+    let parsed: unknown;
+    try {
+      parsed = await req.json();
+    } catch (_e) {
+      return json({ error: "Request body must be JSON" }, 400);
+    }
+    const check = checkClientsRequest(parsed);
+    if (!check.ok) return json({ error: check.error, code: "not_allowed" }, 400);
+    const body = JSON.stringify(parsed);
 
     const response = await fetch(CLIENTS_API_URL, {
       method: "POST",

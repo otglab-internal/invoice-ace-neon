@@ -60,7 +60,15 @@ const AllStaffPage: React.FC = () => {
         const orgId = getOrgId();
         const res = await fetch(
           `https://${projectId}.supabase.co/functions/v1/get-collections-proxy?action=get&name=centre&environment=${env}&org_id=${encodeURIComponent(orgId)}`,
-          { headers: { apikey: anonKey, Authorization: `Bearer ${anonKey}` } }
+          {
+            headers: {
+              apikey: anonKey,
+              Authorization: `Bearer ${anonKey}`,
+              "x-org-id": orgId,
+              "x-environment": env,
+              ...(localStorage.getItem("auth_token") ? { "x-app-jwt": localStorage.getItem("auth_token") as string } : {}),
+            },
+          }
         );
         const data = await res.json();
         if (data?.data && Array.isArray(data.data)) {
