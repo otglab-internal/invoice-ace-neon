@@ -5,9 +5,10 @@
 import { neon } from "npm:@neondatabase/serverless";
 import { pushInvoiceToXero } from "../_shared/xero-invoice.ts";
 
+import { authenticate } from "../_shared/auth.ts";
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, apikey, content-type",
+  "Access-Control-Allow-Headers": "authorization, apikey, content-type, x-api-key, x-app-jwt, x-session-token, x-org-id, x-environment",
 };
 
 const ORG_DB_MAP: Record<string, { prod: string; sb: string }> = {
@@ -24,6 +25,20 @@ Deno.serve(async (req) => {
     const env = body.environment || "production";
     const contactName = body.contact_name || null;
     const action = body.action || "resend";
+
+    // Admin tool: caller must hold a valid staff session or system API key
+    // for the org + environment it acts on.
+    if (typeof orgId !== "string" || typeof env !== "string") {
+      return new Response(JSON.stringify({ error: "org_id and environment must be strings" }), {
+        status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+    const principal = await authenticate(req, { orgId, environment: env });
+    if (!principal) {
+      return new Response(JSON.stringify({ error: "Unauthorized", code: "unauthorized" }), {
+        status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
 
     const mapping = ORG_DB_MAP[orgId];
     if (!mapping) throw new Error(`unknown org ${orgId}`);

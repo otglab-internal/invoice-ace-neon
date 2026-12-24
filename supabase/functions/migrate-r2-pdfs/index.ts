@@ -15,10 +15,11 @@
  */
 import { neon } from "npm:@neondatabase/serverless";
 import { copyR2Object, deleteR2Object } from "../_shared/r2-utils.ts";
+import { authenticate } from "../_shared/auth.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-api-key, x-app-jwt, x-session-token, x-org-id, x-environment",
 };
 
 const TENANTS: { org: string; env: string; secret: string }[] = [
@@ -181,6 +182,18 @@ Deno.serve(async (req) => {
     });
   }
 
+  // Admin tool: needs a valid staff session or system API key, and only
+  // touches the org + environment that credential is valid for.
+  const callerOrg = req.headers.get("x-org-id")?.trim() || "";
+  const callerEnv = req.headers.get("x-environment")?.trim() || "production";
+  const principal = await authenticate(req, { orgId: callerOrg, environment: callerEnv });
+  if (!principal || !callerOrg) {
+    return new Response(JSON.stringify({ error: "Unauthorized", code: "unauthorized" }), {
+      status: 401,
+      headers: { ...corsHeaders, "Content-Type": "application/json" },
+    });
+  }
+
   let dryRun = false;
   let onlyTenant: string | null = null;
   try {
@@ -191,9 +204,8 @@ Deno.serve(async (req) => {
     /* ignore */
   }
 
-  const targets = onlyTenant
-    ? TENANTS.filter(t => `${t.org}:${t.env}` === onlyTenant)
-    : TENANTS;
+  void onlyTenant;
+  const targets = TENANTS.filter(t => t.org === callerOrg && t.env === (callerEnv === "production" ? "production" : "sandbox"));
 
   const results: TenantResult[] = [];
   for (const t of targets) {
