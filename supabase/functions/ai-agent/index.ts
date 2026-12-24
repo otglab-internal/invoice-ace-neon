@@ -1,9 +1,10 @@
 import { neon } from "npm:@neondatabase/serverless";
 
+import { authenticate } from "../_shared/auth.ts";
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers":
-    "authorization, x-client-info, apikey, content-type, x-environment, x-org-id",
+    "authorization, x-api-key, x-app-jwt, x-session-token, x-client-info, apikey, content-type, x-environment, x-org-id",
 };
 
 const ORG_DB_MAP: Record<string, { prod: string; sb: string }> = {
@@ -125,6 +126,22 @@ Deno.serve(async (req) => {
       return json(buildSamplePayload());
     }
 
+    // Everything below reads or changes real invoices: the caller must be a
+    // signed-in staff member or a system with a valid API key for the exact
+    // org + environment it acts on.
+    const orgRaw = body.org_id ?? req.headers.get("x-org-id") ?? "";
+    const envRaw = body.environment ?? req.headers.get("x-environment") ?? "production";
+    if (typeof orgRaw !== "string" || typeof envRaw !== "string" || !ORG_DB_MAP[orgRaw.trim()] ||
+        !["production", "sandbox"].includes(envRaw.trim())) {
+      return json({ error: "Unknown organisation or environment", code: "invalid_org" }, 400);
+    }
+    body.org_id = orgRaw.trim();
+    body.environment = envRaw.trim();
+    const principal = await authenticate(req, { orgId: body.org_id, environment: body.environment });
+    if (!principal) {
+      return json({ error: "Missing or invalid API key / session", code: "unauthorized" }, 401);
+    }
+
     // ── GET-INVOICE-JSON: Fetch from NeonDB ──
     if (action === "get-invoice-json") {
       const { invoice_id, org_id, environment } = body;
@@ -145,8 +162,8 @@ Deno.serve(async (req) => {
     // ── WEBHOOK-OUT ──
     if (action === "webhook-out") {
       const { event_type, invoice, agent_url } = body;
-      if (!agent_url) {
-        return json({ error: "agent_url is required" }, 400);
+      if (typeof agent_url !== "string" || !/^https:\/\//i.test(agent_url)) {
+        return json({ error: "agent_url must be an https URL" }, 400);
       }
 
       const payload = buildAgentPayload(invoice, event_type || "invoice_created");
