@@ -39,8 +39,8 @@ function getDb(req: Request, orgId?: string) {
 // Auth: delegates to Federated Gateway helper.
 // Accepts x-api-key OR session token (x-app-jwt / Authorization Bearer).
 // Returns a Principal with { id, role, email, allowedSystems } or null.
-async function authenticate(req: Request) {
-  return await fgAuthenticate(req);
+async function authenticate(req: Request, orgId: string) {
+  return await fgAuthenticate(req, { orgId });
 }
 
 // External-system endpoints (api-submit / api-get): the caller must present a
@@ -70,7 +70,18 @@ Deno.serve(async (req) => {
   }
 
   try {
-    const { action, org_id: bodyOrgId, ...body } = await req.json();
+    const { action, org_id: rawOrgId, ...body } = await req.json();
+
+    // Resolve the org ONCE to a single string. The same value is used for
+    // the key/session check, the database and the Xero push, so a key valid
+    // for one org can never act on another.
+    if (rawOrgId !== undefined && rawOrgId !== null && typeof rawOrgId !== "string") {
+      return new Response(JSON.stringify({ error: '"org_id" must be a string', code: "invalid_org_id" }), {
+        status: 400,
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+    const bodyOrgId: string = (rawOrgId as string | undefined)?.trim() || req.headers.get("x-org-id")?.trim() || "";
 
     // ping / health — canary probes; no auth required, always returns ok
     if (action === "ping" || action === "health") {
@@ -465,7 +476,7 @@ Deno.serve(async (req) => {
     // notify-amendment — pushes the amended invoice straight to Xero (updates the
     // existing Xero invoice in place when we already know its InvoiceID).
     if (action === "notify-amendment") {
-      const claims = await authenticate(req);
+      const claims = await authenticate(req, bodyOrgId);
       if (!claims) {
         return new Response(JSON.stringify({ error: "Unauthorized" }), {
           status: 401,
@@ -516,7 +527,7 @@ Deno.serve(async (req) => {
 
     // notify-approval — creates the approved invoice directly in Xero
     if (action === "notify-approval") {
-      const claims = await authenticate(req);
+      const claims = await authenticate(req, bodyOrgId);
       if (!claims) {
         return new Response(JSON.stringify({ error: "Unauthorized" }), {
           status: 401,
@@ -567,7 +578,7 @@ Deno.serve(async (req) => {
 
     // send-approval-email — re-enabled, sends to configured approval_notice_emails
     if (action === "send-approval-email") {
-      const claims = await authenticate(req);
+      const claims = await authenticate(req, bodyOrgId);
       if (!claims) {
         return new Response(JSON.stringify({ error: "Unauthorized" }), {
           status: 401,
@@ -626,7 +637,7 @@ Deno.serve(async (req) => {
 
     // send-approved-email — sends to configured approved_invoice_emails after approval
     if (action === "send-approved-email") {
-      const claims = await authenticate(req);
+      const claims = await authenticate(req, bodyOrgId);
       if (!claims) {
         return new Response(JSON.stringify({ error: "Unauthorized" }), {
           status: 401,
@@ -692,7 +703,7 @@ Deno.serve(async (req) => {
     }
 
     // All other actions require authentication
-    const claims = await authenticate(req);
+    const claims = await authenticate(req, bodyOrgId);
     if (!claims) {
       return new Response(JSON.stringify({ error: "Unauthorized" }), {
         status: 401,
@@ -779,7 +790,7 @@ Deno.serve(async (req) => {
         approveXero = await pushInvoiceToXero({
           sql,
           invoiceId: approvedInvoice.id,
-          orgId: req.headers.get("x-org-id") || bodyOrgId || "",
+          orgId: bodyOrgId,
           environment: req.headers.get("x-environment") || "production",
         });
         if (!approveXero.ok) {
