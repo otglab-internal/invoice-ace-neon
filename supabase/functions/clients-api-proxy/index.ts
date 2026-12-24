@@ -31,7 +31,7 @@ Deno.serve(async (req) => {
 
     // Caller must be a signed-in staff member (or a system with its own valid
     // key) for this exact org + environment before we lend the company key.
-    const principal = await authenticate(req, { orgId, environment });
+    const principal = await authenticate(req, { orgId, environment, sessionOnly: true });
     if (!principal) {
       return json({ error: "Your session has expired. Please sign in again.", code: "unauthorized" }, 401);
     }

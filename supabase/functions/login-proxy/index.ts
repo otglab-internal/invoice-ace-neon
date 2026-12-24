@@ -1,7 +1,10 @@
 // Login proxy — forwards login + verify-2fa to the Federated Gateway auth-app.
-// If upstream doesn't return a session token on 2FA success we mint a locally
-// signed `ses_local_...` token so the browser has a credential to send back
-// on subsequent calls. `_shared/auth.ts` verifies these locally.
+// On 2FA success we mint a signed `ses_local_...` session bound to the
+// organisation and environment the person signed in to. The 2FA challenge is
+// wrapped the same way, so the environment chosen at the password step cannot
+// be swapped at the code step. `_shared/auth.ts` verifies these sessions.
+
+import { KNOWN_ORGS, SESSION_PREFIX, companyKey, normalizeEnvironment, readSignedToken, signToken } from "../_shared/auth.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -14,29 +17,8 @@ const EXTERNAL_API_KEY =
   "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImNrcmdsbXh4c3JjdG9mdXBxcmdsIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzI3ODQxMzgsImV4cCI6MjA4ODM2MDEzOH0.ArvthPlj5wq4LdNnJWA9t85DQr_BELyzPCGVcXBP5TQ";
 
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24h
-
-const b64url = (bytes: Uint8Array): string => {
-  let s = "";
-  for (const b of bytes) s += String.fromCharCode(b);
-  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-};
-
-async function mintLocalSession(payload: Record<string, unknown>): Promise<string> {
-  const secret = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
-  const body = { ...payload, exp: Date.now() + SESSION_TTL_MS };
-  const bodyB64 = b64url(new TextEncoder().encode(JSON.stringify(body)));
-  const key = await crypto.subtle.importKey(
-    "raw",
-    new TextEncoder().encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-  const sig = new Uint8Array(
-    await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(bodyB64)),
-  );
-  return `ses_local_${bodyB64}.${b64url(sig)}`;
-}
+const CHALLENGE_TTL_MS = 15 * 60 * 1000;
+const CHALLENGE_PREFIX = "chl_";
 
 const jsonResponse = (data: unknown, status = 200) =>
   new Response(JSON.stringify(data), {
@@ -86,10 +68,20 @@ Deno.serve(async (req) => {
   }
 
   try {
-    const { action, environment, org_id, ...body } = await req.json();
-    const orgId = org_id || "";
+    const { action, environment: rawEnvironment, org_id, ...body } = await req.json();
+    const orgId = typeof org_id === "string" ? org_id.trim() : "";
+    if (!(KNOWN_ORGS as readonly string[]).includes(orgId)) {
+      return jsonResponse({ success: false, error: "Unknown organisation", code: "invalid_org" }, 400);
+    }
+    const environment = normalizeEnvironment(rawEnvironment ?? "production");
 
     if (action === "verify-2fa") {
+      // The challenge carries the org + environment of the password step.
+      const challenge = await readSignedToken(CHALLENGE_PREFIX, body.challenge_token);
+      if (!challenge || challenge.org !== orgId || typeof challenge.c !== "string") {
+        return jsonResponse({ success: false, error: "Invalid or expired challenge token", code: "challenge_expired" });
+      }
+      const sessionEnv = normalizeEnvironment(challenge.env);
       const response = await fetch(LOGIN_URL, {
         method: "POST",
         headers: {
@@ -99,29 +91,28 @@ Deno.serve(async (req) => {
         },
         body: JSON.stringify({
           action: "verify-2fa",
-          challenge_token: body.challenge_token,
+          challenge_token: challenge.c,
           totp_code: body.totp_code,
         }),
       });
 
       const data = await response.json();
-      if (response.ok && data?.success && data?.user) {
-        if (!data.environment) data.environment = environment || "production";
-        const existing =
-          data.token || data.session_token || data.access_token ||
-          data.user?.token || data.user?.session_token || data.user?.access_token;
-        if (!existing) {
-          data.token = await mintLocalSession({
-            sub: data.user.id,
-            email: data.user.email,
-            role: data.user.role,
-            name: `${data.user.first_name ?? ""} ${data.user.last_name ?? ""}`.trim(),
-            org: orgId,
-            env: data.environment,
-          });
-        }
+      if (response.ok && data?.success && data?.user?.id) {
+        data.environment = sessionEnv;
+        // Only our own session is handed to the browser.
+        for (const k of ["session_token", "access_token"]) delete data[k];
+        for (const k of ["token", "session_token", "access_token"]) delete data.user[k];
+        data.token = await signToken(SESSION_PREFIX, {
+          sub: data.user.id,
+          email: data.user.email,
+          role: data.user.role,
+          name: `${data.user.first_name ?? ""} ${data.user.last_name ?? ""}`.trim(),
+          org: orgId,
+          env: sessionEnv,
+        }, SESSION_TTL_MS);
+      } else if (response.ok && data && typeof data === "object") {
+        delete data.token;
       }
-
 
       // 2FA validation failures are expected user-correctable states. Return
       // 200 with a structured body so the React login form can show a message
@@ -133,13 +124,8 @@ Deno.serve(async (req) => {
       return jsonResponse(data, response.status);
     }
 
-    // Login action — resolve api_key from secrets per org + environment
-    const orgUpper = orgId === "stridekidz" ? "SK" : "OTG";
-    const envSuffix = environment === "sandbox" ? "SB" : "PROD";
-    const apiKey =
-      Deno.env.get(`AUTH_API_KEY_${orgUpper}_${envSuffix}`) ||
-      Deno.env.get(environment === "sandbox" ? "AUTH_API_KEY_SANDBOX" : "AUTH_API_KEY_PROD") ||
-      "";
+    // Login action — this app's own gateway key for the org + environment.
+    const apiKey = companyKey(orgId, environment);
 
     if (!apiKey) {
       return new Response(
@@ -179,9 +165,15 @@ Deno.serve(async (req) => {
       const flag =
         d.requires_2fa ?? d.requires2FA ?? d.two_factor_required ??
         d.mfa_required ?? d.requiresTwoFactor ?? (challenge ? true : undefined);
+      // Never pass the raw upstream challenge or any upstream session on.
+      for (const k of ["challengeToken", "challenge", "mfa_token", "two_factor_token", "token", "session_token", "access_token"]) delete d[k];
+      if (d.user && typeof d.user === "object") for (const k of ["challenge_token", "token", "session_token", "access_token"]) delete d.user[k];
+      delete d.challenge_token;
       if (flag) {
         d.requires_2fa = true;
-        if (challenge) d.challenge_token = challenge;
+        if (challenge) {
+          d.challenge_token = await signToken(CHALLENGE_PREFIX, { c: String(challenge), org: orgId, env: environment }, CHALLENGE_TTL_MS);
+        }
       }
       console.log("login-proxy login response keys:", Object.keys(d).join(","), "requires_2fa=", d.requires_2fa, "hasChallenge=", !!d.challenge_token);
     }

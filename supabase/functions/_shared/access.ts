@@ -221,3 +221,35 @@ export function decideTableAccess(
   }
   return deny();
 }
+
+// ── Does a new invoice need approval? ───────────────────────────────────────
+export interface ApprovalTemplate { id: string; format_string: string; requires_approval: boolean }
+
+/** True when `description` is what `format` produces for some field values. */
+function fitsTemplate(description: string, format: string): boolean {
+  const parts = format.split(/\{\{[^{}]*\}\}/).map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  // A template that is nothing but placeholders is free text in disguise.
+  if (parts.every((p) => p.trim() === "")) return false;
+  return new RegExp(`^${parts.join("[\\s\\S]*")}$`).test(description);
+}
+
+/**
+ * Decided on the server from the stored templates and settings. Each line
+ * names the template it was built from; a line with no template, an unknown
+ * template, or text that does not fit its template counts as free text.
+ */
+export function linesNeedApproval(
+  lineItems: unknown,
+  templates: ApprovalTemplate[],
+  freeTextNeedsApproval: boolean,
+): boolean {
+  const lines = Array.isArray(lineItems) ? lineItems : [];
+  if (lines.length === 0) return freeTextNeedsApproval;
+  for (const li of lines as Record<string, unknown>[]) {
+    const tpl = templates.find((t) => t.id === String(li?.template_id ?? ""));
+    const description = String(li?.description ?? "").trim();
+    const isTemplateLine = !!tpl && fitsTemplate(description, String(tpl.format_string ?? "").trim());
+    if (isTemplateLine ? tpl!.requires_approval : freeTextNeedsApproval) return true;
+  }
+  return false;
+}

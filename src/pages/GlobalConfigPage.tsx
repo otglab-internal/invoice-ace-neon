@@ -346,7 +346,7 @@ const GlobalConfigPage: React.FC = () => {
       const exchangeCode = async () => {
         const redirectUri = `${window.location.origin}/global-config`;
         const { data } = await supabase.functions.invoke("xero", {
-          body: { action: "callback", code, redirectUri },
+          body: { action: "callback", code, state: params.get("state"), redirectUri },
           headers: getXeroHeaders(),
         });
         if (data?.success && data?.requiresTenantSelection) {

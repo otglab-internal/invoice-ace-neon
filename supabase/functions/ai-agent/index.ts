@@ -137,7 +137,9 @@ Deno.serve(async (req) => {
     }
     body.org_id = orgRaw.trim();
     body.environment = envRaw.trim();
-    const principal = await authenticate(req, { orgId: body.org_id, environment: body.environment });
+    // Systems only: staff decide invoices through the app, where their role and
+    // tags are checked. A staff sign-in is not accepted here.
+    const principal = await authenticate(req, { orgId: body.org_id, environment: body.environment, apiKeyOnly: true });
     if (!principal) {
       return json({ error: "Missing or invalid API key / session", code: "unauthorized" }, 401);
     }
@@ -215,24 +217,40 @@ Deno.serve(async (req) => {
         environment || req.headers.get("x-environment") || "production"
       );
 
+      if (typeof invoice_id !== "string" || !/^[0-9a-f-]{36}$/i.test(invoice_id)) {
+        return json({ error: "invoice_id must be a valid invoice id" }, 400);
+      }
+      if (amendData != null && (typeof amendData !== "object" || Array.isArray(amendData))) {
+        return json({ error: "amendment_data must be an object" }, 400);
+      }
+      const note = typeof reason === "string" ? reason.slice(0, 2000) : "";
+
+      // Each decision is only allowed from the state it belongs to: an agent
+      // can decide an invoice that is waiting for approval, never one that is
+      // already approved, rejected, sent or paid.
+      let changed: unknown[] = [{}];
       switch (agent_action) {
         case "approve":
-          await sql`UPDATE invoices SET status = 'approved', approved_by = 'ai-agent', approved_at = NOW(), approval_note = ${reason || 'Auto-approved by AI agent'} WHERE id = ${invoice_id}`;
+          changed = await sql`UPDATE invoices SET status = 'approved', approved_by = 'ai-agent', approved_at = NOW(), approval_note = ${note || 'Auto-approved by AI agent'} WHERE id::text = ${invoice_id} AND status = 'pending_approval' RETURNING id` as unknown[];
           break;
         case "reject":
-          await sql`UPDATE invoices SET status = 'rejected', approved_by = 'ai-agent', approved_at = NOW(), approval_note = ${reason || 'Rejected by AI agent'} WHERE id = ${invoice_id}`;
+          changed = await sql`UPDATE invoices SET status = 'rejected', approved_by = 'ai-agent', approved_at = NOW(), approval_note = ${note || 'Rejected by AI agent'} WHERE id::text = ${invoice_id} AND status = 'pending_approval' RETURNING id` as unknown[];
           break;
         case "flag":
-          // No update, just log
+          changed = await sql`SELECT id FROM invoices WHERE id::text = ${invoice_id} LIMIT 1` as unknown[];
           break;
         case "request-amendment":
-          await sql`UPDATE invoices SET amendment_status = 'pending', amendment_data = ${JSON.stringify(amendData || null)}::jsonb, amendment_requested_by = 'ai-agent', amendment_requested_by_name = 'AI Agent', amendment_requested_at = NOW(), amendment_note = ${reason || 'Amendment requested by AI agent'} WHERE id = ${invoice_id}`;
+          changed = await sql`UPDATE invoices SET amendment_status = 'pending', amendment_data = ${JSON.stringify(amendData || null)}::jsonb, amendment_requested_by = 'ai-agent', amendment_requested_by_name = 'AI Agent', amendment_requested_at = NOW(), amendment_note = ${note || 'Amendment requested by AI agent'} WHERE id::text = ${invoice_id} AND status IN ('approved', 'submitted', 'pushed') AND amendment_status IS DISTINCT FROM 'pending' RETURNING id` as unknown[];
           break;
       }
+      if (!changed || changed.length === 0) {
+        return json({ error: "This invoice is not in a state that allows this action", code: "invalid_state" }, 409);
+      }
 
-      // Log the action
+      // Log the action, naming the system whose key was used.
       const logAction = `ai_agent_${agent_action === "request-amendment" ? "amendment_requested" : agent_action + (agent_action === "approve" ? "d" : "ed")}`;
-      await sql`INSERT INTO invoice_logs (invoice_id, action_type, source, performed_by, performed_by_name, details) VALUES (${invoice_id}, ${logAction}, 'ai-agent', 'ai-agent', 'AI Agent', ${JSON.stringify({ agent_action, reason, amendment_data: amendData || null })}::jsonb)`;
+      const actorName = `AI Agent (${principal.name || principal.id})`.slice(0, 120);
+      await sql`INSERT INTO invoice_logs (invoice_id, action_type, source, performed_by, performed_by_name, details) VALUES (${invoice_id}, ${logAction}, 'ai-agent', ${principal.id}, ${actorName}, ${JSON.stringify({ agent_action, reason: note, amendment_data: amendData || null, caller_system_id: principal.id })}::jsonb)`;
 
       return json({ success: true, action_applied: agent_action, invoice_id });
     }

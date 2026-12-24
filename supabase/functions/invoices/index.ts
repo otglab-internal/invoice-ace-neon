@@ -20,7 +20,7 @@ const ORG_DB_MAP: Record<string, { prod: string; sb: string }> = {
 };
 
 function getDb(req: Request, orgId?: string) {
-  const env = req.headers.get("x-environment") || "development";
+  const env = req.headers.get("x-environment")?.trim() || "production";
   const isProd = env === "production";
   const org = orgId || req.headers.get("x-org-id") || "";
   const mapping = ORG_DB_MAP[org];
@@ -41,8 +41,10 @@ function getDb(req: Request, orgId?: string) {
 // Auth: delegates to Federated Gateway helper.
 // Accepts x-api-key OR session token (x-app-jwt / Authorization Bearer).
 // Returns a Principal with { id, role, email, allowedSystems } or null.
+// Staff actions: a staff sign-in for this org + environment. System keys are
+// only accepted on api-submit / api-get.
 async function authenticate(req: Request, orgId: string) {
-  return await fgAuthenticate(req, { orgId });
+  return await fgAuthenticate(req, { orgId, sessionOnly: true });
 }
 
 // External-system endpoints (api-submit / api-get): the caller must present a
@@ -57,7 +59,7 @@ async function authenticateExternal(req: Request, bodyOrgId: unknown) {
 
 function externalUnauthorized() {
   return new Response(JSON.stringify({
-    error: "Missing or invalid API key. Send your system API key in the x-api-key header; it must be valid for this org and environment.",
+    error: "Missing or invalid API key. Send your system API key in the x-api-key header; it must be valid for this org and environment and allowed to act on this invoice system.",
     code: "unauthorized",
   }), { status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" } });
 }

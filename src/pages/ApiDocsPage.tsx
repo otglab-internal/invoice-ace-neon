@@ -106,9 +106,10 @@ x-org-id: otg_lab
 x-environment: sandbox`}
             </pre>
             <p className="text-xs text-muted-foreground mt-2">
-              Before calling on behalf of another system, verify your key's <code>allowedSystemIds</code>
-              includes that target. The gateway will reject the request with <code>403 system_not_allowed</code>
-              otherwise.
+              Your key must be allowed to act on this invoice system: the gateway's list of allowed systems
+              for your key has to include it. A valid key made for a different system is rejected with
+              <code>401 unauthorized</code>. Ask the gateway administrator to grant your system access to the
+              invoice system for the organisation you call.
             </p>
           </div>
 
@@ -125,7 +126,9 @@ x-environment: sandbox`}
             <p className="text-xs text-muted-foreground mt-2">
               <code>api-submit</code> and <code>api-get</code> require <code>x-api-key</code>. The key must be
               valid for the org and environment in the request; a sandbox key (<code>sb_</code>) is rejected
-              on production. Requests without a valid key get <code>401 unauthorized</code>.
+              on production and a production key (<code>prod_</code>) is rejected on sandbox. Requests without a
+              valid key get <code>401 unauthorized</code>. System keys work only on the endpoints documented
+              on this page; everything else needs a staff sign-in.
             </p>
           </div>
 
@@ -158,7 +161,7 @@ x-environment: sandbox`}
                 <tr><td className="py-2 pr-4 font-mono break-all">/functions/v1/invoices</td><td className="py-2 pr-4 font-mono">api-get</td><td className="py-2 pr-4 text-muted-foreground">Fetch invoice + PDFs (base64)</td><td className="py-2 text-muted-foreground">Yes</td></tr>
                 <tr><td className="py-2 pr-4 font-mono break-all">/functions/v1/xero</td><td className="py-2 pr-4 font-mono">list-xero-contacts</td><td className="py-2 pr-4 text-muted-foreground">Search Xero contacts (paginated)</td><td className="py-2 text-muted-foreground">Yes</td></tr>
                 <tr><td className="py-2 pr-4 font-mono break-all">/functions/v1/xero</td><td className="py-2 pr-4 font-mono">create-xero-contact</td><td className="py-2 pr-4 text-muted-foreground">Find-or-create Xero contact by name</td><td className="py-2 text-muted-foreground">Yes</td></tr>
-                <tr><td className="py-2 pr-4 font-mono break-all">/functions/v1/invoice-pdf-webhook</td><td className="py-2 pr-4 font-mono">—</td><td className="py-2 pr-4 text-muted-foreground">Legacy: external uploader attaches a Xero PDF. Fetching a PDF link (GET ?path=) requires a staff session or x-api-key</td><td className="py-2 text-muted-foreground">Upload: No · Download: Yes</td></tr>
+                <tr><td className="py-2 pr-4 font-mono break-all">/functions/v1/invoice-pdf-webhook</td><td className="py-2 pr-4 font-mono">—</td><td className="py-2 pr-4 text-muted-foreground">Legacy: external uploader attaches a Xero PDF (requires x-api-key). Fetching a PDF link (GET ?path=) requires a staff session or x-api-key</td><td className="py-2 text-muted-foreground">Upload: Yes · Download: Yes</td></tr>
                 <tr><td className="py-2 pr-4 font-mono break-all">/functions/v1/login-proxy</td><td className="py-2 pr-4 font-mono">login, verify-2fa</td><td className="py-2 pr-4 text-muted-foreground">Mint an x-app-jwt</td><td className="py-2 text-muted-foreground">No</td></tr>
               </tbody>
             </table>
@@ -608,7 +611,8 @@ app.post("/webhooks/invoice-updates", express.raw({ type: "application/json" }),
           <code className="block text-xs bg-muted p-3 rounded-lg text-foreground break-all">{PDF_WEBHOOK}</code>
           <p className="text-xs text-muted-foreground">
             Optional legacy endpoint for attaching a Xero PDF. Approved invoices now sync their PDF from Xero automatically.
-            Supports <strong>multipart/form-data</strong> or <strong>JSON with base64</strong>.
+            Supports <strong>multipart/form-data</strong> or <strong>JSON with base64</strong>. Requires your system's
+            <code> x-api-key</code> plus <code>x-org-id</code> and <code>x-environment</code>; the invoice must already exist.
           </p>
 
           <div>
@@ -617,6 +621,9 @@ app.post("/webhooks/invoice-updates", express.raw({ type: "application/json" }),
 {`curl -X POST '${PDF_WEBHOOK}' \\
   -H 'apikey: <SUPABASE_ANON_KEY>' \\
   -H 'Authorization: Bearer <SUPABASE_ANON_KEY>' \\
+  -H 'x-api-key: <your system API key>' \\
+  -H 'x-org-id: otg_lab' \\
+  -H 'x-environment: production' \\
   -F 'invoice_id=<uuid>' \\
   -F 'pdf=@/path/to/invoice.pdf'`}
             </pre>
@@ -628,6 +635,9 @@ app.post("/webhooks/invoice-updates", express.raw({ type: "application/json" }),
 {`curl -X POST '${PDF_WEBHOOK}' \\
   -H 'apikey: <SUPABASE_ANON_KEY>' \\
   -H 'Authorization: Bearer <SUPABASE_ANON_KEY>' \\
+  -H 'x-api-key: <your system API key>' \\
+  -H 'x-org-id: otg_lab' \\
+  -H 'x-environment: production' \\
   -H 'Content-Type: application/json' \\
   -d '{
     "invoice_id": "<uuid>",

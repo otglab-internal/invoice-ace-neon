@@ -33,7 +33,7 @@ Deno.serve(async (req) => {
     // The sign-in / key is checked against the same org + environment whose
     // company key is about to be used.
     if (!isInternal) {
-      const claims = await authenticate(req, { orgId, environment });
+      const claims = await authenticate(req, { orgId, environment, sessionOnly: true });
       if (!claims) return unauthorizedResponse(corsHeaders);
     }
 

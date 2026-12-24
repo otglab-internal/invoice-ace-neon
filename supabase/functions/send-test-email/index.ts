@@ -35,10 +35,16 @@ Deno.serve(async (req) => {
         status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
     }
-    const principal = await authenticate(req, { orgId, environment });
+    const principal = await authenticate(req, { orgId, environment, sessionOnly: true });
     if (!principal) {
       return new Response(JSON.stringify({ error: "Your session has expired. Please sign in again.", code: "unauthorized" }), {
         status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+    // The test email uses the company mail settings: admins only, like the page it sits on.
+    if (String(principal.role).trim().toLowerCase() !== "admin") {
+      return new Response(JSON.stringify({ error: "Only an admin can send a test email", code: "forbidden" }), {
+        status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
     }
     const isProd = environment !== "sandbox";

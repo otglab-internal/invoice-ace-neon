@@ -3,7 +3,7 @@ import { uploadToR2, getR2PresignedUrl } from "../_shared/r2-utils.ts";
 import { dispatchApiPush } from "../_shared/api-push.ts";
 import { stripPdfProtection } from "../_shared/pdf-strip.ts";
 import { authenticate } from "../_shared/auth.ts";
-import { isSafePdfPath } from "../_shared/pdf-path.ts";
+import { isInvoiceId, isInvoiceNumber, isSafePdfPath, looksLikePdf } from "../_shared/pdf-path.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -119,13 +119,6 @@ Deno.serve(async (req) => {
     } else if (contentType.includes("application/pdf") || contentType.includes("application/octet-stream")) {
       invoiceId = req.headers.get("x-invoice-id") || url.searchParams.get("invoice_id");
 
-      if (!invoiceId) {
-        return new Response(JSON.stringify({ error: "Missing x-invoice-id header or invoice_id query param" }), {
-          status: 400,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
-      }
-
       const buffer = await req.arrayBuffer();
       pdfBlob = new Blob([buffer], { type: "application/pdf" });
       pdfFilename = "invoice.pdf";
@@ -136,72 +129,59 @@ Deno.serve(async (req) => {
       });
     }
 
-    if (!invoiceId) {
-      return new Response(JSON.stringify({ error: "Missing invoice_id" }), {
-        status: 400,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
+    const json = (body: unknown, status: number) =>
+      new Response(JSON.stringify(body), { status, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+
+    orgId = String(orgId || "").trim();
+    environment = String(environment || "production").trim();
+    if (!ORG_DB_MAP[orgId] || !["production", "sandbox"].includes(environment)) {
+      return json({ error: "Unknown organisation or environment", code: "invalid_org" }, 400);
     }
 
-    if (!orgId) {
-      return new Response(JSON.stringify({ error: "Missing org_id (header x-org-id, query param, or body field)" }), {
-        status: 400,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
+    // 1. Only a system with a valid API key for this org + environment may
+    //    upload. Nothing is written anywhere before this passes.
+    const principal = await authenticate(req, { orgId, environment, apiKeyOnly: true });
+    if (!principal) {
+      return json({ error: "Missing or invalid API key. Send your system API key in the x-api-key header.", code: "unauthorized" }, 401);
     }
 
+    // 2. The id must be a plain invoice id — it becomes part of the file path.
+    if (!isInvoiceId(invoiceId)) return json({ error: "invoice_id must be a valid invoice id", code: "invalid_invoice_id" }, 400);
+    const invoiceNumber = req.headers.get("x-invoice-number")?.trim() || null;
+    if (invoiceNumber && !isInvoiceNumber(invoiceNumber)) {
+      return json({ error: "x-invoice-number is not a valid invoice number", code: "invalid_invoice_number" }, 400);
+    }
     if (!pdfBlob) {
-      return new Response(
-        JSON.stringify({ error: "Missing PDF data (use 'pdf' field for multipart or 'pdf_base64' for JSON)" }),
-        {
-          status: 400,
-          headers: { ...corsHeaders, "Content-Type": "application/json" },
-        },
-      );
+      return json({ error: "Missing PDF data (use 'pdf' field for multipart or 'pdf_base64' for JSON)" }, 400);
     }
+    const originalBytes = new Uint8Array(await pdfBlob.arrayBuffer());
+    if (!looksLikePdf(originalBytes)) return json({ error: "The uploaded file is not a PDF", code: "invalid_pdf" }, 400);
 
-    // Resolve tenant DB
+    // 3. The invoice must exist in this org's database before any file is written.
     const dbUrl = getDbUrl(orgId, environment);
-    if (!dbUrl) {
-      return new Response(JSON.stringify({ error: `No database configured for org=${orgId} env=${environment}` }), {
-        status: 500,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
+    if (!dbUrl) return json({ error: "Database not configured for this organisation" }, 500);
+    const sql = neon(dbUrl);
+    const found = await sql`SELECT 1 FROM invoices WHERE id::text = ${invoiceId} LIMIT 1` as unknown[];
+    if (found.length === 0) return json({ error: "Invoice not found", code: "not_found" }, 404);
 
-    // Upload PDF to Cloudflare R2 (strip any password / permission protection first).
     // Flat-folder layout: invoices/<invoiceId>.pdf — pdfFilename is intentionally ignored.
     void pdfFilename;
     const storagePath = `invoices/${invoiceId}.pdf`;
     try {
-      const originalBytes = new Uint8Array(await pdfBlob.arrayBuffer());
       const cleanBytes = await stripPdfProtection(originalBytes);
       await uploadToR2(storagePath, cleanBytes, "application/pdf");
     } catch (uploadErr) {
       console.error("R2 upload error:", uploadErr);
-      return new Response(JSON.stringify({ error: "Failed to upload PDF", details: String(uploadErr) }), {
-        status: 500,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
+      return json({ error: "Failed to upload PDF" }, 500);
     }
-
-    // Grab invoice number from header if provided
-    const invoiceNumber = req.headers.get("x-invoice-number") || null;
-
-    // Ensure columns exist, then update invoice in tenant-specific Neon DB
-    const sql = neon(dbUrl);
-    await sql`ALTER TABLE invoices ADD COLUMN IF NOT EXISTS invoice_pdf_url TEXT`;
-    await sql`ALTER TABLE invoices ADD COLUMN IF NOT EXISTS invoice_number TEXT`;
-    await sql`ALTER TABLE invoices ADD COLUMN IF NOT EXISTS callback_url TEXT`;
-    await sql`ALTER TABLE invoices ADD COLUMN IF NOT EXISTS receipt_pdf_url TEXT`;
 
     if (invoiceNumber) {
-      await sql`UPDATE invoices SET invoice_pdf_url = ${storagePath}, invoice_number = ${invoiceNumber} WHERE id = ${invoiceId}`;
+      await sql`UPDATE invoices SET invoice_pdf_url = ${storagePath}, invoice_number = ${invoiceNumber} WHERE id::text = ${invoiceId}`;
     } else {
-      await sql`UPDATE invoices SET invoice_pdf_url = ${storagePath} WHERE id = ${invoiceId}`;
+      await sql`UPDATE invoices SET invoice_pdf_url = ${storagePath} WHERE id::text = ${invoiceId}`;
     }
 
-    console.log(`Updated invoice ${invoiceId} in ${orgId}/${environment} with R2 path: ${storagePath}`);
+    console.log(`Updated invoice ${invoiceId} in ${orgId}/${environment} with R2 path: ${storagePath} (uploaded by ${principal.id})`);
 
     // Push to external app if this invoice was submitted via api-submit with a callback_url.
     // Distinguish unpaid vs paid by reading the current status (Xero may re-deliver the PDF after payment).
@@ -229,7 +209,7 @@ Deno.serve(async (req) => {
     );
   } catch (err) {
     console.error("invoice-pdf-webhook error:", err);
-    return new Response(JSON.stringify({ error: "Internal server error", details: String(err) }), {
+    return new Response(JSON.stringify({ error: "Internal server error" }), {
       status: 500,
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });

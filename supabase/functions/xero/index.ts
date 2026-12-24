@@ -1,5 +1,6 @@
 import { neon } from "npm:@neondatabase/serverless";
 import { authenticate, unauthorizedResponse } from "../_shared/auth.ts";
+import { normalizeRole } from "../_shared/access.ts";
 import { uploadToR2 } from "../_shared/r2-utils.ts";
 import { createReceiptPdfBytes } from "../_shared/receipt-pdf.ts";
 import { reconcileInvoicePayments, listInvoicePayments } from "../_shared/invoice-payments.ts";
@@ -294,12 +295,18 @@ async function fetchXeroInvoiceByNumber(invoiceNumber: string, accessToken: stri
   return { invoice: data.Invoices?.[0] || null, status: res.status };
 }
 
+const XERO_SYSTEM_ACTIONS = new Set(["list-xero-contacts", "create-xero-contact"]);
+const XERO_ADMIN_ACTIONS = new Set(["get-auth-url", "callback", "list-tenants", "select-tenant", "disconnect"]);
+// Ends in "_token" so it is masked like the other Xero secrets when settings are read.
+const XERO_STATE_KEY = "xero_oauth_state_token";
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { headers: corsHeaders });
   }
 
-  // All Xero actions require an authenticated app user.
+  // All Xero actions require a signed-in staff member of this org + environment.
+  // A system API key is accepted only for the two documented contact actions.
   const claims = await authenticate(req);
   if (!claims) return unauthorizedResponse(corsHeaders);
 
@@ -316,6 +323,23 @@ Deno.serve(async (req) => {
     }
 
     const sql = getDb(orgId, environment);
+
+    if (claims.kind !== "session" && !XERO_SYSTEM_ACTIONS.has(action)) {
+      return new Response(JSON.stringify({ error: "This action is only available to signed-in staff", code: "forbidden" }), {
+        status: 403,
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    // Connecting, re-pointing or disconnecting the company's Xero is for
+    // admins only — the Global Config page is hidden from everyone else, and
+    // this is where that is actually enforced.
+    if (XERO_ADMIN_ACTIONS.has(action) && normalizeRole(claims.role) !== "admin") {
+      return new Response(JSON.stringify({ error: "Only an admin can change the Xero connection", code: "forbidden" }), {
+        status: 403,
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
 
     // ACTION: get-auth-url
     if (action === "get-auth-url") {
@@ -349,7 +373,10 @@ Deno.serve(async (req) => {
         console.log("Xero forced reauthorize prepared", revokeResult);
       }
 
+      // Remember who started this connection. The callback is only accepted
+      // from the same admin, with this exact value, within 15 minutes, once.
       const state = crypto.randomUUID();
+      await upsertConfig(sql, XERO_STATE_KEY, JSON.stringify({ state, by: claims.id, exp: Date.now() + 15 * 60 * 1000 }));
       const scopes = REQUIRED_XERO_SCOPES.join(" ");
       // prompt=consent forces Xero to re-display the permission screen so newly
       // added scopes (e.g. accounting.contacts write) are actually granted on
@@ -373,7 +400,19 @@ Deno.serve(async (req) => {
         });
       }
 
-      const config = await getConfigMap(sql, ["xero_client_id", "xero_client_secret"]);
+      const config = await getConfigMap(sql, ["xero_client_id", "xero_client_secret", XERO_STATE_KEY]);
+
+      let pending: { state?: string; by?: string; exp?: number } = {};
+      try { pending = JSON.parse(config[XERO_STATE_KEY] || "{}"); } catch { /* none pending */ }
+      await upsertConfig(sql, XERO_STATE_KEY, ""); // single use, whatever the outcome
+      const sentState = typeof body.state === "string" ? body.state : "";
+      if (!sentState || !pending.state || sentState !== pending.state || pending.by !== claims.id ||
+          typeof pending.exp !== "number" || Date.now() > pending.exp) {
+        return new Response(JSON.stringify({
+          error: "This Xero connection attempt is not valid or has expired. Please start the connection again from Global Config.",
+          code: "invalid_state",
+        }), { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+      }
 
       if (!config.xero_client_id || !config.xero_client_secret) {
         return new Response(JSON.stringify({ error: "Xero credentials not configured" }), {

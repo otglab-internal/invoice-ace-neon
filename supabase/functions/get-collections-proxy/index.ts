@@ -30,7 +30,7 @@ Deno.serve(async (req) => {
         status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
     }
-    const principal = await authenticate(req, { orgId, environment });
+    const principal = await authenticate(req, { orgId, environment, sessionOnly: true });
     if (!principal) {
       return new Response(JSON.stringify({ error: "Your session has expired. Please sign in again.", code: "unauthorized" }), {
         status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" },

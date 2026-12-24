@@ -4,6 +4,7 @@ import { loadActor } from "../_shared/actor.ts";
 import {
   canSeeInvoice, decideInvoiceUpdate, decideTableAccess, INVOICE_INSERT_COLUMNS,
   isSecretConfigKey, permissionsFor, SECRET_MASK, visibleConfigRows, type DataAction,
+  linesNeedApproval,
 } from "../_shared/access.ts";
 
 const corsHeaders = {
@@ -18,7 +19,7 @@ const ORG_DB_MAP: Record<string, { prod: string; sb: string }> = {
 };
 
 function getDb(req: Request) {
-  const env = req.headers.get("x-environment") || "development";
+  const env = req.headers.get("x-environment")?.trim() || "production";
   const isProd = env === "production";
   const org = req.headers.get("x-org-id") || "";
   const mapping = ORG_DB_MAP[org];
@@ -131,7 +132,7 @@ Deno.serve(async (req) => {
 
   // 1. Must be a signed-in staff member of this org. System API keys are for
   //    the documented integration endpoints, not for raw table access.
-  const claims = await authenticate(req);
+  const claims = await authenticate(req, { sessionOnly: true });
   if (!claims) return unauthorizedResponse(corsHeaders);
   if (claims.kind !== "session") return err(403, "This endpoint is only available to signed-in staff");
   if (!ORG_DB_MAP[req.headers.get("x-org-id") || ""]) return err(400, "Unknown organisation");
@@ -242,20 +243,35 @@ Deno.serve(async (req) => {
         }
         sanitizedRow.submitted_by_system_id = actor.id;
 
-        // Whether approval is needed is decided here, not by the browser.
-        let needsApproval = sanitizedRow.requires_approval === true;
-        if (!needsApproval) {
+        // Whether approval is needed is decided here, not by the browser:
+        // the person's own flag, then every line against the stored templates
+        // and the free-text setting.
+        let needsApproval = false;
+        {
           const flagged = await runQuery(sql,
             `SELECT 1 FROM user_approval_flags WHERE requires_approval = true
                AND (system_id = $1 OR lower(user_name) = ANY($2::text[])) LIMIT 1`,
             [actor.id, actor.names]) as unknown[];
           needsApproval = flagged.length > 0;
         }
-        if (!needsApproval && sanitizedRow.template_id) {
-          const tpl = await runQuery(sql,
-            `SELECT 1 FROM invoice_templates WHERE id::text = $1 AND requires_approval = true LIMIT 1`,
-            [String(sanitizedRow.template_id)]) as unknown[];
-          needsApproval = tpl.length > 0;
+        if (!needsApproval) {
+          const tpls = await runQuery(sql,
+            `SELECT id::text AS id, format_string, requires_approval FROM invoice_templates`, []) as Record<string, unknown>[];
+          const cfg = await runQuery(sql,
+            `SELECT value FROM global_config WHERE key = 'freetext_requires_approval' LIMIT 1`, []) as Record<string, unknown>[];
+          needsApproval = linesNeedApproval(
+            sanitizedRow.line_items,
+            tpls.map((t) => ({ id: String(t.id), format_string: String(t.format_string ?? ""), requires_approval: t.requires_approval === true })),
+            String(cfg[0]?.value ?? "").trim() === "true",
+          );
+        }
+        // The per-line template id is only for this decision; it is not stored.
+        if (Array.isArray(sanitizedRow.line_items)) {
+          sanitizedRow.line_items = (sanitizedRow.line_items as Record<string, unknown>[]).map((li) => {
+            if (!li || typeof li !== "object") return li;
+            const { template_id: _t, ...rest } = li;
+            return rest;
+          });
         }
         sanitizedRow.requires_approval = needsApproval;
         sanitizedRow.status = needsApproval ? "pending_approval" : "submitted";

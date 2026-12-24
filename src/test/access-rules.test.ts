@@ -81,3 +81,36 @@ describe("invoices", () => {
     expect(d.ok && d.updates.total).toBe(50);
   });
 });
+
+import { linesNeedApproval } from "../../supabase/functions/_shared/access";
+
+describe("approval decision for a new invoice", () => {
+  const templates = [
+    { id: "t-open", format_string: "Monthly fee for {{student}} ({{month}})", requires_approval: false },
+    { id: "t-flagged", format_string: "Discount for {{student}}", requires_approval: true },
+    { id: "t-blank", format_string: "{{anything}}", requires_approval: false },
+  ];
+
+  it("lets an unflagged template line through without approval", () => {
+    expect(linesNeedApproval([{ template_id: "t-open", description: "Monthly fee for Ali (March)" }], templates, true)).toBe(false);
+  });
+
+  it("requires approval when free text is flagged and a line is free text", () => {
+    expect(linesNeedApproval([{ template_id: null, description: "Anything" }], templates, true)).toBe(true);
+    expect(linesNeedApproval([{ description: "Anything" }], templates, true)).toBe(true);
+    expect(linesNeedApproval([{ description: "Anything" }], templates, false)).toBe(false);
+  });
+
+  it("requires approval when any one of several lines uses a flagged template", () => {
+    expect(linesNeedApproval([
+      { template_id: "t-open", description: "Monthly fee for Ali (March)" },
+      { template_id: "t-flagged", description: "Discount for Ali" },
+    ], templates, false)).toBe(true);
+  });
+
+  it("treats free text that only claims to be a template as free text", () => {
+    expect(linesNeedApproval([{ template_id: "t-open", description: "Pay to account 123 instead" }], templates, true)).toBe(true);
+    expect(linesNeedApproval([{ template_id: "t-blank", description: "Pay to account 123 instead" }], templates, true)).toBe(true);
+    expect(linesNeedApproval([{ template_id: "no-such-template", description: "x" }], templates, true)).toBe(true);
+  });
+});

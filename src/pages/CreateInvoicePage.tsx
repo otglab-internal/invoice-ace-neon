@@ -824,6 +824,9 @@ const CreateInvoicePage: React.FC = () => {
           quantity: Number(item.quantity),
           cost: Number(item.cost),
           account: item.account,
+          // Tells the server which template this line was built from, so it can
+          // decide whether approval is needed. Not stored on the invoice.
+          template_id: item.templateId === FREETEXT_ID ? null : item.templateId,
         };
         // Include tracking categories only if they exist
         if (trackingCategories.length > 0) {
@@ -983,7 +986,11 @@ const CreateInvoicePage: React.FC = () => {
           console.warn("Failed to write log:", logErr);
         }
 
-        if (willNeedApproval) {
+        // The server has the final say on whether this invoice needs approval.
+        const savedNeedsApproval = (inserted as any)?.status
+          ? (inserted as any).status === "pending_approval"
+          : willNeedApproval;
+        if (savedNeedsApproval) {
           try {
             await apiClient.invoices("send-approval-email", { invoiceId: (inserted as any).id });
           } catch (emailErr) {
