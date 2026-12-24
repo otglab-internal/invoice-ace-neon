@@ -21,7 +21,7 @@ export const isPartiallyPaidStatus = (status?: string | null) => {
 export const canDownloadReceiptPdf = (status?: string | null, receiptPdfUrl?: string | null) =>
   !!receiptPdfUrl || isFullyPaidStatus(status) || isPartiallyPaidStatus(status);
 
-function getFunctionHeaders(): Record<string, string> {
+export function getFunctionHeaders(): Record<string, string> {
   const headers: Record<string, string> = {
     "x-org-id": getOrgId(),
     "X-Environment": localStorage.getItem("auth_environment") || "production",
@@ -36,7 +36,7 @@ export async function getSignedPdfUrl(storagePath: string): Promise<string> {
   const anonKey = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY;
   const res = await fetch(
     `${baseUrl}/functions/v1/invoice-pdf-webhook?path=${encodeURIComponent(storagePath)}`,
-    { headers: { apikey: anonKey } },
+    { headers: { apikey: anonKey, ...getFunctionHeaders() } },
   );
   const result = await res.json();
   if (!result.signedUrl) throw new Error(result.error || "Failed to get PDF URL");

@@ -13,6 +13,7 @@ import { toast } from "sonner";
 import { useAuth } from "@/contexts/AuthContext";
 import { neonQuery, neonInsert, neonUpdate } from "@/lib/neon-client";
 import { supabase } from "@/integrations/supabase/client";
+import { getFunctionHeaders } from "@/lib/invoice-receipts";
 import { logActivity } from "@/lib/activity-logger";
 
 interface LineItem {
@@ -667,7 +668,7 @@ const ApprovalsPage: React.FC = () => {
                                 try {
                                   const res = await fetch(
                                     `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/invoice-pdf-webhook?path=${encodeURIComponent(selected.invoice_pdf_url!)}`,
-                                    { headers: { apikey: import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY } }
+                                    { headers: { apikey: import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY, ...getFunctionHeaders() } }
                                   );
                                   const result = await res.json();
                                   if (result.signedUrl) {
@@ -747,7 +748,7 @@ const ApprovalsPage: React.FC = () => {
                     try {
                       const res = await fetch(
                         `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/invoice-pdf-webhook?path=${encodeURIComponent(detailInvoice.invoice_pdf_url!)}`,
-                        { headers: { apikey: import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY } }
+                        { headers: { apikey: import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY, ...getFunctionHeaders() } }
                       );
                       const result = await res.json();
                       if (result.signedUrl) {

@@ -8,7 +8,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { neonQuery } from "@/lib/neon-client";
 import { toast } from "@/hooks/use-toast";
 import { generateReceiptPdf } from "@/lib/generate-receipt-pdf";
-import { canDownloadReceiptPdf, getSignedPdfUrl, isFullyPaidStatus, syncReceiptPdf } from "@/lib/invoice-receipts";
+import { canDownloadReceiptPdf, getFunctionHeaders, getSignedPdfUrl, isFullyPaidStatus, syncReceiptPdf } from "@/lib/invoice-receipts";
 import { useBranding } from "@/hooks/use-branding";
 import InvoiceStatusBadge from "@/components/InvoiceStatusBadge";
 import InvoiceRowActions from "@/components/InvoiceRowActions";
@@ -121,7 +121,7 @@ const AllInvoicesPage: React.FC = () => {
       const anonKey = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY;
       const res = await fetch(
         `${baseUrl}/functions/v1/invoice-pdf-webhook?path=${encodeURIComponent(inv.invoice_pdf_url)}`,
-        { headers: { apikey: anonKey } }
+        { headers: { apikey: anonKey, ...getFunctionHeaders() } }
       );
       const result = await res.json();
       if (result.signedUrl) {
