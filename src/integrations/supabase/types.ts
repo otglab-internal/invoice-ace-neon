@@ -19,18 +19,19 @@ export type Database = {
           action_type: string
           category: string
           created_at: string
-          details: Json
+          details: NonNullable<Json>
           environment: string
           id: string
           org_id: string
           performed_by: string
           performed_by_name: string
         }
+        ComputedFields: never
         Insert: {
           action_type: string
           category?: string
           created_at?: string
-          details?: Json
+          details?: NonNullable<Json>
           environment?: string
           id?: string
           org_id?: string
@@ -41,7 +42,7 @@ export type Database = {
           action_type?: string
           category?: string
           created_at?: string
-          details?: Json
+          details?: NonNullable<Json>
           environment?: string
           id?: string
           org_id?: string
@@ -58,6 +59,7 @@ export type Database = {
           updated_at: string
           value: string
         }
+        ComputedFields: never
         Insert: {
           id?: string
           key: string
@@ -78,7 +80,7 @@ export type Database = {
         Row: {
           action_type: string
           created_at: string
-          details: Json
+          details: NonNullable<Json>
           environment: string
           id: string
           invoice_id: string
@@ -87,10 +89,11 @@ export type Database = {
           performed_by_name: string
           source: string
         }
+        ComputedFields: never
         Insert: {
           action_type: string
           created_at?: string
-          details?: Json
+          details?: NonNullable<Json>
           environment?: string
           id?: string
           invoice_id: string
@@ -102,7 +105,7 @@ export type Database = {
         Update: {
           action_type?: string
           created_at?: string
-          details?: Json
+          details?: NonNullable<Json>
           environment?: string
           id?: string
           invoice_id?: string
@@ -126,7 +129,7 @@ export type Database = {
           created_at: string
           created_by: string | null
           environment: string
-          fields: Json
+          fields: NonNullable<Json>
           format_string: string
           id: string
           name: string
@@ -134,11 +137,12 @@ export type Database = {
           requires_approval: boolean
           updated_at: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           created_by?: string | null
           environment?: string
-          fields?: Json
+          fields?: NonNullable<Json>
           format_string?: string
           id?: string
           name: string
@@ -150,7 +154,7 @@ export type Database = {
           created_at?: string
           created_by?: string | null
           environment?: string
-          fields?: Json
+          fields?: NonNullable<Json>
           format_string?: string
           id?: string
           name?: string
@@ -174,7 +178,7 @@ export type Database = {
           callback_url: string | null
           contact_id: string | null
           contact_name: string
-          contact_persons: Json
+          contact_persons: NonNullable<Json>
           created_at: string
           due_days: number
           environment: string
@@ -182,7 +186,7 @@ export type Database = {
           invoice_date: string
           invoice_number: string | null
           invoice_pdf_url: string | null
-          line_items: Json
+          line_items: NonNullable<Json>
           org_id: string
           receipt_pdf_url: string | null
           recipient_emails: string[]
@@ -196,6 +200,7 @@ export type Database = {
           template_id: string | null
           total: number
         }
+        ComputedFields: never
         Insert: {
           amendment_data?: Json | null
           amendment_note?: string | null
@@ -209,7 +214,7 @@ export type Database = {
           callback_url?: string | null
           contact_id?: string | null
           contact_name: string
-          contact_persons?: Json
+          contact_persons?: NonNullable<Json>
           created_at?: string
           due_days?: number
           environment?: string
@@ -217,7 +222,7 @@ export type Database = {
           invoice_date: string
           invoice_number?: string | null
           invoice_pdf_url?: string | null
-          line_items?: Json
+          line_items?: NonNullable<Json>
           org_id?: string
           receipt_pdf_url?: string | null
           recipient_emails?: string[]
@@ -244,7 +249,7 @@ export type Database = {
           callback_url?: string | null
           contact_id?: string | null
           contact_name?: string
-          contact_persons?: Json
+          contact_persons?: NonNullable<Json>
           created_at?: string
           due_days?: number
           environment?: string
@@ -252,7 +257,7 @@ export type Database = {
           invoice_date?: string
           invoice_number?: string | null
           invoice_pdf_url?: string | null
-          line_items?: Json
+          line_items?: NonNullable<Json>
           org_id?: string
           receipt_pdf_url?: string | null
           recipient_emails?: string[]
@@ -290,6 +295,7 @@ export type Database = {
           user_name: string
           user_role: string
         }
+        ComputedFields: never
         Insert: {
           assigned_by?: string | null
           centre_locations?: string[]
@@ -330,6 +336,7 @@ export type Database = {
           updated_at: string
           user_name: string
         }
+        ComputedFields: never
         Insert: {
           created_at?: string
           environment?: string
